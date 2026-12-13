@@ -1,8 +1,8 @@
 use super::Board;
 use crate::nnue::{Accumulator, FeatureBases, ThreatList, ThreatWeights};
-use crate::types::{Color, Move, MoveType, Piece, PieceType};
+use crate::types::{Color, Move, Piece, PieceType};
 
-const THREAT_INCREMENTAL_LIMIT: usize = 4;
+const THREAT_INCREMENTAL_LIMIT: usize = 16;
 
 impl Board {
     pub fn reset_accumulator_stack(&mut self) {
