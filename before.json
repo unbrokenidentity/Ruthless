@@ -1,103 +1,103 @@
 {
   "profile_path": "profile.json.gz",
-  "target_tail": "info depth 11 seldepth 24 score cp 1 nodes 64112 nps 377129 hashfull 827 time 170 pv d4d3 a5a4 d7e6 e1d2 f3h3 d2h6 d3c3 c2b2 c3b3 b2a2 b3b8\ninfo depth 12 seldepth 25 score cp 10 nodes 96340 nps 382301 hashfull 831 time 252 pv d4d3 a5a4 d7e6 e1d2 d3a3 a4a3 f3a3 d2h6 a3h3 h6c1 h3h5 c2d3\nBench: 3385923 nodes 207387 nps",
+  "target_tail": "info depth 11 seldepth 24 score cp 1 nodes 64112 nps 238334 hashfull 827 time 269 pv d4d3 a5a4 d7e6 e1d2 f3h3 d2h6 d3c3 c2b2 c3b3 b2a2 b3b8\ninfo depth 12 seldepth 25 score cp 10 nodes 96340 nps 241453 hashfull 831 time 399 pv d4d3 a5a4 d7e6 e1d2 d3a3 a4a3 f3a3 d2h6 a3h3 h6c1 h3h5 c2d3\nBench: 3385923 nodes 214242 nps",
   "missing_symbols": false,
   "threads": [
     {
       "handle": "t-4",
-      "name": "Thread <16980>",
-      "cpu_ms": 8385.29,
+      "name": "Thread <15604>",
+      "cpu_ms": 8842.88,
       "components": [
         {
           "name": "Ruthless::nnue",
-          "self_pct": 43.6,
+          "self_pct": 47.2,
           "max_total_pct": 7.0,
-          "func_count": 54,
-          "top_function": "Ruthless::nnue::l1_forward_avx2() (inl)"
+          "func_count": 57,
+          "top_function": "Ruthless::nnue::forward::l1_forward_avx2() (inl)"
         },
         {
           "name": "Ruthless::movepick",
-          "self_pct": 9.4,
-          "max_total_pct": 3.1,
-          "func_count": 11,
+          "self_pct": 9.1,
+          "max_total_pct": 3.0,
+          "func_count": 10,
           "top_function": "Ruthless::movepick::MovePicker::next()"
         },
         {
           "name": "Ruthless::search",
-          "self_pct": 7.9,
-          "max_total_pct": 3.4,
+          "self_pct": 8.2,
+          "max_total_pct": 3.8,
           "func_count": 6,
           "top_function": "Ruthless::search::Searcher::negamax()"
         },
         {
-          "name": "Ruthless::types",
-          "self_pct": 5.5,
-          "max_total_pct": 2.8,
-          "func_count": 9,
-          "top_function": "Ruthless::types::Move::move_type() (inl?)"
-        },
-        {
           "name": "Ruthless::board",
-          "self_pct": 4.4,
-          "max_total_pct": 1.0,
+          "self_pct": 4.7,
+          "max_total_pct": 1.2,
           "func_count": 9,
           "top_function": "Ruthless::board::Board::make_move()"
         },
         {
-          "name": "Ruthless::bitboard",
-          "self_pct": 4.3,
+          "name": "Ruthless::types",
+          "self_pct": 4.5,
           "max_total_pct": 2.7,
+          "func_count": 9,
+          "top_function": "Ruthless::types::Move::move_type() (inl?)"
+        },
+        {
+          "name": "Ruthless::bitboard",
+          "self_pct": 4.2,
+          "max_total_pct": 2.2,
           "func_count": 6,
           "top_function": "Ruthless::bitboard::impl$2::bitand() (inl?)"
         },
         {
           "name": "Ruthless::tt",
-          "self_pct": 3.3,
-          "max_total_pct": 1.1,
-          "func_count": 5,
+          "self_pct": 2.7,
+          "max_total_pct": 1.3,
+          "func_count": 4,
           "top_function": "Ruthless::tt::TranspositionTable::probe() (inl?)"
         },
         {
           "name": "[std]",
-          "self_pct": 3.2,
-          "max_total_pct": 0.9,
-          "func_count": 13,
-          "top_function": "core::ptr::const_ptr::impl$0::add() (inl?)"
-        },
-        {
-          "name": "[external]",
-          "self_pct": 2.1,
-          "max_total_pct": 0.9,
-          "func_count": 6,
-          "top_function": "fun_2a5e30"
+          "self_pct": 2.4,
+          "max_total_pct": 1.5,
+          "func_count": 12,
+          "top_function": "core::ptr::write() (inl?)"
         },
         {
           "name": "Ruthless::attacks",
-          "self_pct": 1.8,
-          "max_total_pct": 0.6,
+          "self_pct": 1.9,
+          "max_total_pct": 0.7,
           "func_count": 5,
           "top_function": "Ruthless::attacks::SliderTables::bishop_attacks() (inl?)"
-        },
-        {
-          "name": "[simd]",
-          "self_pct": 1.3,
-          "max_total_pct": 7.9,
-          "func_count": 8,
-          "top_function": "core::core_arch::x86::avx::_mm256_store_si256() (inl?)"
         },
         {
           "name": "Ruthless::setwise",
           "self_pct": 1.0,
           "max_total_pct": 0.5,
-          "func_count": 4,
+          "func_count": 3,
           "top_function": "Ruthless::setwise::extract_moves() (inl?)"
         },
         {
+          "name": "[external]",
+          "self_pct": 1.0,
+          "max_total_pct": 0.7,
+          "func_count": 2,
+          "top_function": "fun_2a5e30"
+        },
+        {
           "name": "Ruthless::pawn_pairs",
-          "self_pct": 0.6,
-          "max_total_pct": 0.4,
+          "self_pct": 0.7,
+          "max_total_pct": 0.5,
           "func_count": 2,
           "top_function": "Ruthless::pawn_pairs::append_move_pawn_pair_diffs()"
+        },
+        {
+          "name": "[simd]",
+          "self_pct": 0.7,
+          "max_total_pct": 3.3,
+          "func_count": 4,
+          "top_function": "core::core_arch::x86::avx::_mm256_store_si256() (inl?)"
         },
         {
           "name": "Ruthless::see",
@@ -107,27 +107,6 @@
           "top_function": "Ruthless::see::see()"
         },
         {
-          "name": "Ruthless::movegen",
-          "self_pct": 0.4,
-          "max_total_pct": 0.4,
-          "func_count": 1,
-          "top_function": "Ruthless::movegen::generate_pawn_captures_pseudo() (inl?)"
-        },
-        {
-          "name": "Ruthless::alloc",
-          "self_pct": 0.3,
-          "max_total_pct": 0.3,
-          "func_count": 1,
-          "top_function": "Ruthless::alloc::impl$1::deref() (inl?)"
-        },
-        {
-          "name": "__chkstk()",
-          "self_pct": 0.3,
-          "max_total_pct": 0.3,
-          "func_count": 1,
-          "top_function": "__chkstk()"
-        },
-        {
           "name": "Ruthless::zobrist",
           "self_pct": 0.3,
           "max_total_pct": 0.3,
@@ -135,329 +114,336 @@
           "top_function": "Ruthless::zobrist::h2() (inl)"
         },
         {
-          "name": "[atomic]",
-          "self_pct": 0.2,
-          "max_total_pct": 1.8,
-          "func_count": 1,
-          "top_function": "core::sync::atomic::atomic_load() (inl?)"
-        },
-        {
-          "name": "[os:vcruntime140.dll]",
+          "name": "Ruthless::movegen",
           "self_pct": 0.2,
           "max_total_pct": 0.2,
           "func_count": 1,
-          "top_function": "memmove"
+          "top_function": "Ruthless::movegen::generate_pawn_captures_pseudo() (inl?)"
+        },
+        {
+          "name": "Ruthless::alloc",
+          "self_pct": 0.2,
+          "max_total_pct": 0.2,
+          "func_count": 1,
+          "top_function": "Ruthless::alloc::impl$1::deref() (inl?)"
+        },
+        {
+          "name": "__chkstk()",
+          "self_pct": 0.2,
+          "max_total_pct": 0.2,
+          "func_count": 1,
+          "top_function": "__chkstk()"
         }
       ],
       "hot_self_functions": [
         {
-          "handle": "f-330",
-          "name": "core::core_arch::x86::sse::_mm_prefetch() (inl?)",
+          "handle": "f-326",
+          "name": "core::core_arch::x86::avx2::_mm256_add_epi16() (inl?)",
           "component": "[simd]",
-          "self_pct": 7.9,
-          "total_pct": 7.9
+          "self_pct": 11.7,
+          "total_pct": 11.7
         },
         {
-          "handle": "f-359",
+          "handle": "f-345",
+          "name": "core::core_arch::x86::avx2::_mm256_sub_epi16() (inl?)",
+          "component": "[simd]",
+          "self_pct": 8.1,
+          "total_pct": 8.1
+        },
+        {
+          "handle": "f-339",
           "name": "core::core_arch::x86::avx2::_mm256_maddubs_epi16() (inl)",
           "component": "[simd]",
           "self_pct": 7.0,
           "total_pct": 7.0
         },
         {
-          "handle": "f-341",
-          "name": "core::core_arch::x86::avx2::_mm256_add_epi16() (inl?)",
-          "component": "[simd]",
-          "self_pct": 4.5,
-          "total_pct": 4.5
-        },
-        {
-          "handle": "f-316",
+          "handle": "f-308",
           "name": "Ruthless::search::Searcher::negamax()",
           "component": "Ruthless::search",
-          "self_pct": 3.4,
-          "total_pct": 3.4
+          "self_pct": 3.8,
+          "total_pct": 3.8
         },
         {
-          "handle": "f-425",
+          "handle": "f-421",
           "name": "core::core_arch::x86::avx::_mm256_load_si256() (inl?)",
           "component": "[simd]",
           "self_pct": 3.3,
           "total_pct": 3.3
         },
         {
-          "handle": "f-376",
-          "name": "core::core_arch::x86::avx2::_mm256_sub_epi16() (inl?)",
-          "component": "[simd]",
-          "self_pct": 3.2,
-          "total_pct": 3.2
-        },
-        {
-          "handle": "f-340",
+          "handle": "f-334",
           "name": "Ruthless::movepick::MovePicker::next()",
           "component": "Ruthless::movepick",
-          "self_pct": 3.1,
-          "total_pct": 3.1
+          "self_pct": 3.0,
+          "total_pct": 3.0
         },
         {
-          "handle": "f-390",
+          "handle": "f-397",
           "name": "Ruthless::types::Move::move_type() (inl?)",
           "component": "Ruthless::types",
-          "self_pct": 2.8,
-          "total_pct": 2.8
-        },
-        {
-          "handle": "f-437",
-          "name": "Ruthless::bitboard::impl$2::bitand() (inl?)",
-          "component": "Ruthless::bitboard",
           "self_pct": 2.7,
           "total_pct": 2.7
         },
         {
-          "handle": "f-339",
+          "handle": "f-344",
           "name": "core::core_arch::x86::sse2::_mm_load_si128() (inl?)",
           "component": "[simd]",
           "self_pct": 2.5,
           "total_pct": 2.5
         },
         {
-          "handle": "f-405",
+          "handle": "f-316",
           "name": "Ruthless::search::Searcher::corrected_eval() (inl?)",
           "component": "Ruthless::search",
           "self_pct": 2.2,
           "total_pct": 2.2
         },
         {
-          "handle": "f-338",
-          "name": "Ruthless::nnue::apply_threat_chunk_12()",
-          "component": "Ruthless::nnue",
-          "self_pct": 2.1,
-          "total_pct": 2.1
+          "handle": "f-330",
+          "name": "Ruthless::bitboard::impl$2::bitand() (inl?)",
+          "component": "Ruthless::bitboard",
+          "self_pct": 2.2,
+          "total_pct": 2.2
         },
         {
-          "handle": "f-345",
+          "handle": "f-380",
           "name": "core::sync::atomic::atomic_load() (inl?)",
           "component": "[atomic]",
-          "self_pct": 1.8,
-          "total_pct": 1.8
-        },
-        {
-          "handle": "f-397",
-          "name": "Ruthless::movepick::MovePicker::pick_best() (inl)",
-          "component": "Ruthless::movepick",
           "self_pct": 1.7,
           "total_pct": 1.7
         },
         {
-          "handle": "f-385",
-          "name": "core::core_arch::x86::avx2::_mm256_madd_epi16() (inl)",
-          "component": "[simd]",
-          "self_pct": 1.5,
-          "total_pct": 1.5
-        },
-        {
-          "handle": "f-382",
-          "name": "core::core_arch::x86::avx::_mm256_store_si256() (inl?)",
-          "component": "[simd]",
-          "self_pct": 1.5,
-          "total_pct": 1.5
-        },
-        {
-          "handle": "f-377",
-          "name": "Ruthless::nnue::collect_xray_threat_diffs_both()",
-          "component": "Ruthless::nnue",
-          "self_pct": 1.5,
-          "total_pct": 1.5
-        },
-        {
-          "handle": "f-393",
+          "handle": "f-340",
           "name": "Ruthless::movepick::MovePicker::score_quiets_with() (inl)",
           "component": "Ruthless::movepick",
+          "self_pct": 1.6,
+          "total_pct": 1.6
+        },
+        {
+          "handle": "f-383",
+          "name": "core::core_arch::x86::avx2::_mm256_madd_epi16() (inl)",
+          "component": "[simd]",
+          "self_pct": 1.6,
+          "total_pct": 1.6
+        },
+        {
+          "handle": "f-415",
+          "name": "core::ptr::non_null::impl$15::eq() (inl?)",
+          "component": "[std]",
+          "self_pct": 1.5,
+          "total_pct": 1.5
+        },
+        {
+          "handle": "f-404",
+          "name": "Ruthless::movepick::MovePicker::pick_best() (inl)",
+          "component": "Ruthless::movepick",
+          "self_pct": 1.4,
+          "total_pct": 1.4
+        },
+        {
+          "handle": "f-372",
+          "name": "core::core_arch::x86::sse::_mm_prefetch() (inl?)",
+          "component": "[simd]",
+          "self_pct": 1.4,
+          "total_pct": 1.4
+        },
+        {
+          "handle": "f-384",
+          "name": "Ruthless::nnue::threats::collect_xray_threat_diffs_both()",
+          "component": "Ruthless::nnue",
           "self_pct": 1.3,
           "total_pct": 1.3
         },
         {
-          "handle": "f-317",
-          "name": "Ruthless::search::Searcher::quiescence()",
-          "component": "Ruthless::search",
+          "handle": "f-417",
+          "name": "Ruthless::board::Board::make_move()",
+          "component": "Ruthless::board",
           "self_pct": 1.2,
           "total_pct": 1.2
         },
         {
-          "handle": "f-449",
-          "name": "Ruthless::tt::TranspositionTable::store() (inl?)",
-          "component": "Ruthless::tt",
-          "self_pct": 1.1,
-          "total_pct": 1.1
+          "handle": "f-315",
+          "name": "Ruthless::search::Searcher::quiescence()",
+          "component": "Ruthless::search",
+          "self_pct": 1.0,
+          "total_pct": 1.0
+        },
+        {
+          "handle": "f-401",
+          "name": "core::core_arch::x86::avx::_mm256_store_si256() (inl?)",
+          "component": "[simd]",
+          "self_pct": 1.0,
+          "total_pct": 1.0
         }
       ],
       "hot_total_functions": [
         {
-          "handle": "f-302",
+          "handle": "f-297",
           "name": "Ruthless::uci::run_bench_cli()",
           "component": "Ruthless::uci",
           "self_pct": 0.0,
-          "total_pct": 99.4
+          "total_pct": 99.5
         },
         {
-          "handle": "f-316",
+          "handle": "f-298",
+          "name": "Ruthless::uci::run_bench()",
+          "component": "Ruthless::uci",
+          "self_pct": 0.0,
+          "total_pct": 99.5
+        },
+        {
+          "handle": "f-308",
           "name": "Ruthless::search::Searcher::negamax()",
           "component": "Ruthless::search",
           "self_pct": 0.0,
           "total_pct": 99.4
         },
         {
-          "handle": "f-308",
-          "name": "Ruthless::uci::run_bench()",
-          "component": "Ruthless::uci",
-          "self_pct": 0.0,
-          "total_pct": 99.4
-        },
-        {
-          "handle": "f-314",
+          "handle": "f-306",
           "name": "Ruthless::threadpool::ThreadPool::start_search()",
           "component": "Ruthless::threadpool",
           "self_pct": 0.0,
-          "total_pct": 99.4
+          "total_pct": 99.3
         },
         {
-          "handle": "f-315",
+          "handle": "f-307",
           "name": "Ruthless::search::Searcher::search()",
           "component": "Ruthless::search",
           "self_pct": 0.0,
-          "total_pct": 99.4
-        },
-        {
-          "handle": "f-321",
-          "name": "Ruthless::eval::evaluate()",
-          "component": "Ruthless::eval",
-          "self_pct": 0.0,
-          "total_pct": 57.8
-        },
-        {
-          "handle": "f-322",
-          "name": "Ruthless::nnue::evaluate_scaled()",
-          "component": "Ruthless::nnue",
-          "self_pct": 0.0,
-          "total_pct": 57.7
+          "total_pct": 99.3
         },
         {
           "handle": "f-317",
+          "name": "Ruthless::eval::evaluate()",
+          "component": "Ruthless::eval",
+          "self_pct": 0.0,
+          "total_pct": 59.9
+        },
+        {
+          "handle": "f-318",
+          "name": "Ruthless::nnue::evaluate_scaled()",
+          "component": "Ruthless::nnue",
+          "self_pct": 0.0,
+          "total_pct": 59.8
+        },
+        {
+          "handle": "f-315",
           "name": "Ruthless::search::Searcher::quiescence()",
           "component": "Ruthless::search",
           "self_pct": 0.0,
-          "total_pct": 46.6
+          "total_pct": 46.3
         },
         {
-          "handle": "f-323",
+          "handle": "f-319",
           "name": "Ruthless::board::Board::ensure_threats_ready()",
           "component": "Ruthless::board",
           "self_pct": 0.0,
-          "total_pct": 28.3
+          "total_pct": 27.8
         },
         {
-          "handle": "f-324",
+          "handle": "f-320",
           "name": "Ruthless::board::Board::ensure_threats_ready_slow()",
           "component": "Ruthless::board",
           "self_pct": 0.0,
-          "total_pct": 28.2
+          "total_pct": 27.7
         },
         {
-          "handle": "f-325",
+          "handle": "f-321",
           "name": "Ruthless::board::Board::update_threat_frame_step()",
           "component": "Ruthless::board",
           "self_pct": 0.0,
-          "total_pct": 19.7
+          "total_pct": 18.5
         },
         {
-          "handle": "f-340",
-          "name": "Ruthless::movepick::MovePicker::next()",
-          "component": "Ruthless::movepick",
-          "self_pct": 0.0,
-          "total_pct": 18.0
-        },
-        {
-          "handle": "f-370",
+          "handle": "f-364",
           "name": "Ruthless::board::Board::ensure_accumulator_ready()",
           "component": "Ruthless::board",
           "self_pct": 0.0,
-          "total_pct": 15.2
+          "total_pct": 16.8
         },
         {
-          "handle": "f-371",
+          "handle": "f-365",
           "name": "Ruthless::board::Board::ensure_accumulator_ready_slow()",
           "component": "Ruthless::board",
           "self_pct": 0.0,
-          "total_pct": 15.1
+          "total_pct": 16.8
         },
         {
-          "handle": "f-327",
-          "name": "Ruthless::nnue::apply_threat_delta_from_avx2()",
-          "component": "Ruthless::nnue",
+          "handle": "f-334",
+          "name": "Ruthless::movepick::MovePicker::next()",
+          "component": "Ruthless::movepick",
           "self_pct": 0.0,
-          "total_pct": 14.6
+          "total_pct": 16.6
         },
         {
-          "handle": "f-356",
-          "name": "Ruthless::nnue::forward_multilayer_raw()",
+          "handle": "f-336",
+          "name": "Ruthless::nnue::forward::forward_multilayer_raw()",
           "component": "Ruthless::nnue",
           "self_pct": 0.0,
-          "total_pct": 13.9
+          "total_pct": 15.0
         },
         {
-          "handle": "f-326",
-          "name": "Ruthless::nnue::ThreatAccumulator::apply_lists_from()",
+          "handle": "f-324",
+          "name": "Ruthless::nnue::simd::apply_threat_delta_from_avx2()",
           "component": "Ruthless::nnue",
           "self_pct": 0.0,
-          "total_pct": 10.9
+          "total_pct": 14.8
         },
         {
-          "handle": "f-338",
-          "name": "Ruthless::nnue::apply_threat_chunk_12()",
+          "handle": "f-322",
+          "name": "Ruthless::nnue::accumulator::ThreatAccumulator::apply_lists_from()",
           "component": "Ruthless::nnue",
           "self_pct": 0.0,
-          "total_pct": 10.8
+          "total_pct": 14.8
         },
         {
-          "handle": "f-357",
-          "name": "Ruthless::nnue::l1_forward()",
+          "handle": "f-323",
+          "name": "Ruthless::nnue::simd::apply_threat_delta_from_simd()",
           "component": "Ruthless::nnue",
           "self_pct": 0.0,
-          "total_pct": 8.9
+          "total_pct": 14.8
         },
         {
-          "handle": "f-358",
-          "name": "Ruthless::nnue::l1_forward_avx2()",
+          "handle": "f-325",
+          "name": "Ruthless::nnue::simd::apply_threat_chunk_12()",
           "component": "Ruthless::nnue",
           "self_pct": 0.0,
-          "total_pct": 8.8
+          "total_pct": 11.7
+        },
+        {
+          "handle": "f-409",
+          "name": "Ruthless::nnue::accumulator::refresh_side_with_finny()",
+          "component": "Ruthless::nnue",
+          "self_pct": 0.0,
+          "total_pct": 10.4
         }
       ],
       "annotations": [
         {
-          "handle": "f-316",
+          "handle": "f-308",
           "name": "Ruthless::search::Searcher::negamax()",
-          "self_pct": 3.4,
-          "total_pct": 3.4,
-          "body": "Self time: 577 samples, Total time: 16696 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\search\\negamax.rs (1104 lines)\n  584 of 16705 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  798                   \n  799                           let mut picker_buf = std::mem::MaybeUninit::<MovePicker>::uninit();\n  800               16          let picker = MovePicker::init_in_place(&mut picker_buf, tt_move, killers, counter_move, in_check);\n  801       3        3          let mut discovered_candidates: Option<Bitboard> = None;\n  802               11          let their_king = board.king_square(!board.side_to_move);\n  803                   \n  804      77     2598          while let Some(m) = picker.next(\n  805                               board,\n  806                               &self.history,\n  807               13              &self.pawn_history,\n  808                               &self.conthist,\n  809                3              &self.noisy_history,\n  810                               ply,\n  811                               &self.played_pieces,\n  812                               &self.played_moves,\n  813                           ) {\n  814                1              if m == excluded_move {\n  815                                   continue;\n  816                               }\n  817                   \n  818       4       32              let is_capture = board.piece_on[m.to()] != Piece::None || m.move_type() == MoveType::EnPassant;\n  819                               let is_quiet = !is_capture && m.move_type() != MoveType::Promotion;\n  820       1        1              let hist = if moves_searched == 0 {\n  821                                   0\n  822       2        2              } else if picker.last_has_hist {\n  823       1        2                  picker.last_hist\n  824                               } else if is_quiet {\n  825                2                  let pt = picker.pawn_threats(board);\n  826               53                  self.quiet_history_score(board, ply, m, pt)\n  827                               } else {"
+          "self_pct": 3.8,
+          "total_pct": 3.8,
+          "body": "Self time: 610 samples, Total time: 16168 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\search\\negamax.rs (1104 lines)\n  622 of 16183 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  798                   \n  799                           let mut picker_buf = std::mem::MaybeUninit::<MovePicker>::uninit();\n  800               20          let picker = MovePicker::init_in_place(&mut picker_buf, tt_move, killers, counter_move, in_check);\n  801       2        3          let mut discovered_candidates: Option<Bitboard> = None;\n  802               11          let their_king = board.king_square(!board.side_to_move);\n  803                   \n  804      97     2372          while let Some(m) = picker.next(\n  805                               board,\n  806                               &self.history,\n  807                3              &self.pawn_history,\n  808                4              &self.conthist,\n  809                5              &self.noisy_history,\n  810                               ply,\n  811                               &self.played_pieces,"
         },
         {
-          "handle": "f-340",
+          "handle": "f-334",
           "name": "Ruthless::movepick::MovePicker::next()",
-          "self_pct": 3.1,
-          "total_pct": 3.1,
-          "body": "Self time: 518 samples, Total time: 3016 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\movepick.rs (762 lines)\n  1410 of 3235 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  443                           let mut i = self.cur_idx;\n  444                           let count = self.moves.count;\n  445       8        8          let s0 = unsafe { self.scores[i].assume_init() };\n  446      11       12          let mut best0 = ((s0 as i64) << 16) | ((255 - i) as i64);\n  447       2        2          i += 1;\n  448                   \n  449       1        1          if i < count {\n  450       6        6              let s1 = unsafe { self.scores[i].assume_init() };\n  451       3        3              let mut best1 = ((s1 as i64) << 16) | ((255 - i) as i64);\n  452                               i += 1;\n  453                   \n  454      39       43              while i + 1 < count {\n  455      34       35                  let a = unsafe { self.scores[i].assume_init() };\n  456      18       20                  let b = unsafe { self.scores[i + 1].assume_init() };\n  457      67       69                  let cand0 = ((a as i64) << 16) | ((255 - i) as i64);\n  458      19       19                  let cand1 = ((b as i64) << 16) | ((254 - i) as i64);\n  459               33                  best0 = best0.max(cand0);\n  460               11                  best1 = best1.max(cand1);\n  461                                   i += 2;\n  462                               }\n  463                   \n  464      19       20              if i < count {\n  465      16       17                  let a = unsafe { self.scores[i].assume_init() };\n  466      12       12                  let cand = ((a as i64) << 16) | ((255 - i) as i64);\n  467                                   best0 = best0.max(cand);\n  468                               }\n  469                   \n  470                9              best0 = best0.max(best1);\n  471                           }\n  472                   "
+          "self_pct": 3.0,
+          "total_pct": 3.0,
+          "body": "Self time: 482 samples, Total time: 2697 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\movepick.rs (762 lines)\n  1334 of 2792 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  443                           let mut i = self.cur_idx;\n  444                           let count = self.moves.count;\n  445       7        7          let s0 = unsafe { self.scores[i].assume_init() };\n  446      11       11          let mut best0 = ((s0 as i64) << 16) | ((255 - i) as i64);\n  447       1        1          i += 1;\n  448                   \n  449       1        1          if i < count {\n  450       2        2              let s1 = unsafe { self.scores[i].assume_init() };\n  451       3        3              let mut best1 = ((s1 as i64) << 16) | ((255 - i) as i64);\n  452                               i += 1;\n  453                   \n  454      49       50              while i + 1 < count {\n  455      29       29                  let a = unsafe { self.scores[i].assume_init() };\n  456      30       30                  let b = unsafe { self.scores[i + 1].assume_init() };\n  457       6        7                  let cand0 = ((a as i64) << 16) | ((255 - i) as i64);\n  458      13       13                  let cand1 = ((b as i64) << 16) | ((254 - i) as i64);\n  459               38                  best0 = best0.max(cand0);\n  460               12                  best1 = best1.max(cand1);\n  461                                   i += 2;\n  462                               }\n  463                   \n  464      32       32              if i < count {\n  465      15       16                  let a = unsafe { self.scores[i].assume_init() };\n  466       5        6                  let cand = ((a as i64) << 16) | ((255 - i) as i64);\n  467                1                  best0 = best0.max(cand);\n  468                               }\n  469                   \n  470                9              best0 = best0.max(best1);\n  471                           }\n  472                   "
         },
         {
-          "handle": "f-390",
+          "handle": "f-397",
           "name": "Ruthless::types::Move::move_type() (inl?)",
-          "self_pct": 2.8,
-          "total_pct": 2.8,
-          "body": "Self time: 468 samples, Total time: 483 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\types.rs (406 lines)\n  1031 of 1089 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  330                       #[inline(always)]\n  331                       pub const fn move_type(self) -> MoveType {\n  332     462      476          match (self.0 >> 14) & 3 {\n  333                               0 => MoveType::Normal,\n  334       6        7              1 => MoveType::Castling,\n  335                               2 => MoveType::EnPassant,\n  336                               3 => MoveType::Promotion,\n       ...\n  309                       #[inline(always)]\n  310                       pub const fn from(self) -> Square {\n  311      41       41          Square::new((self.0 & 0x3F) as u8)\n  312                       }\n  313                   \n  314                       #[inline(always)]\n  315                       pub const fn to(self) -> Square {\n  316      54       57          Square::new(((self.0 >> 6) & 0x3F) as u8)\n  317                       }\n  318                   \n  319                       #[inline(always)]\n  320                       pub const fn promo_type(self) -> PieceType {\n  321     128      128          match (self.0 >> 12) & 3 {\n  322                               0 => PieceType::Knight,\n  323                               1 => PieceType::Bishop,\n  324                               2 => PieceType::Rook,\n  325       3        3              3 => PieceType::Queen,\n  326                               _ => PieceType::None,\n  327                           }"
+          "self_pct": 2.7,
+          "total_pct": 2.7,
+          "body": "Self time: 440 samples, Total time: 455 samples\nSource file: D:\\library\\Desktop\\help\\Ruthless\\Ruthless\\src\\types.rs (406 lines)\n  816 of 864 samples have line number information\n Line    Self    Total  Source\n────────────────────────────────────────────────────────────────────────────────\n  330                       #[inline(always)]\n  331                       pub const fn move_type(self) -> MoveType {\n  332     430      446          match (self.0 >> 14) & 3 {\n  333                               0 => MoveType::Normal,\n  334       2        2              1 => MoveType::Castling,\n  335                               2 => MoveType::EnPassant,\n  336                               3 => MoveType::Promotion,\n       ...\n  122                       #[inline(always)]\n  123                       pub const fn color(self) -> Color {\n  124      31       32          PIECE_COLORS[self as usize]\n  125                       }\n  126                   \n  127                       #[inline(always)]\n  128                       pub const fn piece_type(self) -> PieceType {\n  129      82       87          PIECE_TYPES[self as usize]\n  130                       }\n  131                   }\n       ...\n  309                       #[inline(always)]\n  310                       pub const fn from(self) -> Square {\n  311      32       32          Square::new((self.0 & 0x3F) as u8)\n  312                       }\n  313                   \n  314                       #[inline(always)]\n  315                       pub const fn to(self) -> Square {\n  316      44       44          Square::new(((self.0 >> 6) & 0x3F) as u8)\n  317                       }\n  318                   "
         }
       ],
-      "top_down_excerpt": "[Thread: t-4 (Thread <16980>, Ruthless.exe) | View: Full profile | Full: 16,543s]\n\nThread: Thread <16980>\n\nNote: active samples only (idle excluded) — use --include-idle to include idle samples.\n\nTop-Down Call Tree:\nNote: (inl) = inlined by the compiler into the nearest non-inlined ancestor above. (inl?) = some calls were inlined by the compiler.\n\n.. [skipped 13 startup/std frames]\n   │  f-302. Ruthless.exe!Ruthless::uci::run_bench_cli() (inl) [total: 99.4%, self: 0.0%]\n   │  ├─ f-308. Ruthless.exe!Ruthless::uci::run_bench() [total: 99.4%, self: 0.0%]\n   │  │  ├─ f-314. Ruthless.exe!Ruthless::threadpool::ThreadPool::start_search() [total: 99.4%, self: 0.0%]\n   │  │  │  f-315. Ruthless.exe!Ruthless::search::Searcher::search() (inl) [total: 99.4%, self: 0.0%]\n   │  │  │  ├─ f-316. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 99.3%, self: 0.0%]\n   │  │  │  ├─ .. [collapsed 23 repeated recursive frames of Ruthless::search::Searcher::negamax() (99.3% -> 1.4%, self sum: 3.3%)]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (8 more children: combined 1.4%, max 1.0%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (11 more children: combined 0.7%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (11 more children: combined 0.5%, max 0.2%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (12 more children: combined 1.1%, max 0.7%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 0.7%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (9 more children: combined 0.7%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (10 more children: combined 0.7%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.4%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-321. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 0.7%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (1 more children: combined 0.7%, max 0.7%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (9 more children: combined 0.7%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (15 more children: combined 0.9%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.5%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-321. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 1.0%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  f-322. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl) [total: 1.0%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (3 more children: combined 1.0%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (5 more children: combined 0.5%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (21 more children: combined 1.1%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 2.8%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-321. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 1.5%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  f-322. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl) [total: 1.5%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (3 more children: combined 1.5%, max 0.6%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.1%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (11 more children: combined 1.0%, max 0.6%)",
-      "bottom_up_excerpt": "[Thread: t-4 (Thread <16980>, Ruthless.exe) | View: Full profile | Full: 16,543s]\n\nThread: Thread <16980>\n\nNote: active samples only (idle excluded) — use --include-idle to include idle samples.\n\nBottom-Up Call Tree:\nNote: (inl) = inlined by the compiler into the nearest non-inlined ancestor above. (inl?) = some calls were inlined by the compiler.\n\nf-330. Ruthless.exe!core::core_arch::x86::sse::_mm_prefetch() (inl?) [total: 7.9%, self: 7.9%]\n├─ f-389. Ruthless.exe!core::ptr::const_ptr::impl$0::add() (inl?) [total: 4.8%, self: 0.0%]\n│  ├─ f-338. Ruthless.exe!Ruthless::nnue::apply_threat_chunk_12() [total: 2.0%, self: 0.0%]\n│  │  f-327. Ruthless.exe!Ruthless::nnue::apply_threat_delta_from_avx2() [total: 2.0%, self: 0.0%]\n│  │  ├─ f-326. Ruthless.exe!Ruthless::nnue::ThreatAccumulator::apply_lists_from() (inl) [total: 1.5%, self: 0.0%]\n│  │  │  f-325. Ruthless.exe!Ruthless::board::Board::update_threat_frame_step() [total: 1.5%, self: 0.0%]\n│  │  │  f-324. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready_slow() [total: 1.5%, self: 0.0%]\n│  │  │  f-323. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready() (inl?) [total: 1.5%, self: 0.0%]\n│  │  │  f-322. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl?) [total: 1.5%, self: 0.0%]\n│  │  │  f-321. Ruthless.exe!Ruthless::eval::evaluate() (inl?) [total: 1.5%, self: 0.0%]\n│  │  │  ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.0%, self: 0.0%]\n│  │  │  │  ├─ f-316. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 0.6%, self: 0.0%]\n│  │  │  │  ├─ .. [collapsed 2 repeated recursive frames of Ruthless::search::Searcher::negamax() (0.6% -> 0.6%, self sum: 0.0%)]\n│  │  │  │  │  └─ ... (1 more children: combined 0.6%, max 0.6%)\n│  │  │  │  └─ ... (1 more children: combined 0.4%, max 0.4%)\n│  │  │  └─ f-316. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 0.4%, self: 0.0%]\n│  │  │     └─ ... (1 more children: combined 0.4%, max 0.4%)\n│  │  └─ f-402. Ruthless.exe!Ruthless::nnue::ThreatList::as_slice() (inl) [total: 0.6%, self: 0.0%]\n│  │     f-346. Ruthless.exe!Ruthless::board::Board::update_threat_frame_step_pre() [total: 0.6%, self: 0.0%]\n│  │     f-324. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready_slow() [total: 0.6%, self: 0.0%]\n│  │     f-323. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready() (inl?) [total: 0.6%, self: 0.0%]\n│  │     f-322. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl?) [total: 0.6%, self: 0.0%]\n│  │     f-321. Ruthless.exe!Ruthless::eval::evaluate() (inl?) [total: 0.6%, self: 0.0%]\n│  │     ├─ f-317. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 0.4%, self: 0.0%]\n│  │     │  └─ ... (2 more children: combined 0.4%, max 0.2%)\n│  │     └─ ... (1 more children: combined 0.2%, max 0.2%)\n│  ├─ f-514. Ruthless.exe!Ruthless::nnue::prefetch_psq_seq() (inl?) [total: 1.6%, self: 0.0%]\n│  │  ├─ f-491. Ruthless.exe!Ruthless::nnue::apply_psq_lists_avx2() [total: 1.2%, self: 0.0%]\n│  │  │  f-490. Ruthless.exe!Ruthless::nnue::apply_psq_lists() (inl) [total: 1.2%, self: 0.0%]\n│  │  │  f-472. Ruthless.exe!Ruthless::nnue::refresh_side_with_finny() (inl) [total: 1.2%, self: 0.0%]\n│  │  │  f-371. Ruthless.exe!Ruthless::board::Board::ensure_accumulator_ready_slow() [total: 1.2%, self: 0.0%]"
+      "top_down_excerpt": "[Thread: t-4 (Thread <15604>, Ruthless.exe) | View: Full profile | Full: 16,044s]\n\nThread: Thread <15604>\n\nNote: active samples only (idle excluded) — use --include-idle to include idle samples.\n\nTop-Down Call Tree:\nNote: (inl) = inlined by the compiler into the nearest non-inlined ancestor above. (inl?) = some calls were inlined by the compiler.\n\n.. [skipped 13 startup/std frames]\n   f-297. Ruthless.exe!Ruthless::uci::run_bench_cli() (inl) [total: 99.5%, self: 0.0%]\n   ├─ f-298. Ruthless.exe!Ruthless::uci::run_bench() [total: 99.5%, self: 0.0%]\n   │  ├─ f-306. Ruthless.exe!Ruthless::threadpool::ThreadPool::start_search() [total: 99.3%, self: 0.0%]\n   │  │  f-307. Ruthless.exe!Ruthless::search::Searcher::search() (inl) [total: 99.3%, self: 0.0%]\n   │  │  ├─ f-308. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 99.2%, self: 0.0%]\n   │  │  ├─ .. [collapsed 23 repeated recursive frames of Ruthless::search::Searcher::negamax() (99.2% -> 1.3%, self sum: 3.4%)]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (7 more children: combined 1.2%, max 0.9%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (11 more children: combined 0.6%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (14 more children: combined 0.7%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 0.9%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (8 more children: combined 0.9%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (12 more children: combined 0.6%, max 0.3%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.0%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (7 more children: combined 1.0%, max 0.6%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (14 more children: combined 0.6%, max 0.2%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.8%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 1.0%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  f-318. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl) [total: 1.0%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (3 more children: combined 1.0%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (9 more children: combined 0.7%, max 0.6%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (22 more children: combined 1.2%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.9%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 1.3%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  f-318. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl) [total: 1.3%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (3 more children: combined 1.3%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (9 more children: combined 0.6%, max 0.5%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-317. Ruthless.exe!Ruthless::eval::evaluate() (inl) [total: 0.6%, self: 0.0%]\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (1 more children: combined 0.6%, max 0.6%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  └─ ... (16 more children: combined 0.7%, max 0.4%)\n   │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 3.2%, self: 0.0%]",
+      "bottom_up_excerpt": "[Thread: t-4 (Thread <15604>, Ruthless.exe) | View: Full profile | Full: 16,044s]\n\nThread: Thread <15604>\n\nNote: active samples only (idle excluded) — use --include-idle to include idle samples.\n\nBottom-Up Call Tree:\nNote: (inl) = inlined by the compiler into the nearest non-inlined ancestor above. (inl?) = some calls were inlined by the compiler.\n\nf-326. Ruthless.exe!core::core_arch::x86::avx2::_mm256_add_epi16() (inl?) [total: 11.7%, self: 11.7%]\n├─ f-325. Ruthless.exe!Ruthless::nnue::simd::apply_threat_chunk_12() (inl) [total: 5.1%, self: 0.0%]\n│  f-324. Ruthless.exe!Ruthless::nnue::simd::apply_threat_delta_from_avx2() [total: 5.1%, self: 0.0%]\n│  f-323. Ruthless.exe!Ruthless::nnue::simd::apply_threat_delta_from_simd() (inl?) [total: 5.1%, self: 0.0%]\n│  f-322. Ruthless.exe!Ruthless::nnue::accumulator::ThreatAccumulator::apply_lists_from() (inl?) [total: 5.1%, self: 0.0%]\n│  ├─ f-321. Ruthless.exe!Ruthless::board::Board::update_threat_frame_step() [total: 3.7%, self: 0.0%]\n│  │  f-320. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready_slow() [total: 3.7%, self: 0.0%]\n│  │  f-319. Ruthless.exe!Ruthless::board::Board::ensure_threats_ready() (inl?) [total: 3.7%, self: 0.0%]\n│  │  f-318. Ruthless.exe!Ruthless::nnue::evaluate_scaled() (inl?) [total: 3.7%, self: 0.0%]\n│  │  f-317. Ruthless.exe!Ruthless::eval::evaluate() (inl?) [total: 3.7%, self: 0.0%]\n│  │  ├─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 1.9%, self: 0.0%]\n│  │  │  ├─ f-308. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 1.3%, self: 0.0%]\n│  │  │  ├─ .. [collapsed 8 repeated recursive frames of Ruthless::search::Searcher::negamax() (1.3% -> 1.1%, self sum: 0.0%)]\n│  │  │  │  │  │  │  │  │  │  └─ ... (2 more children: combined 1.1%, max 1.0%)\n│  │  │  │  │  │  │  │  │  └─ ... (1 more children: combined 0.1%, max 0.1%)\n│  │  │  │  │  │  │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │  │  │  │  │  │  └─ ... (1 more children: combined 0.1%, max 0.1%)\n│  │  │  │  │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │  │  │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │  │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │  │  └─ f-315. Ruthless.exe!Ruthless::search::Searcher::quiescence() [total: 0.7%, self: 0.0%]\n│  │  │     └─ ... (2 more children: combined 0.7%, max 0.4%)\n│  │  └─ f-308. Ruthless.exe!Ruthless::search::Searcher::negamax() [total: 1.8%, self: 0.0%]\n│  │  └─ .. [collapsed 9 repeated recursive frames of Ruthless::search::Searcher::negamax() (1.8% -> 1.4%, self sum: 0.0%)]\n│  │     │  │  │  │  │  │  │  └─ ... (2 more children: combined 1.4%, max 1.1%)\n│  │     │  │  │  │  │  │  └─ ... (1 more children: combined 0.1%, max 0.1%)\n│  │     │  │  │  │  │  └─ ... (1 more children: combined 0.1%, max 0.1%)\n│  │     │  │  │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │     │  │  │  └─ ... (1 more children: combined 0.1%, max 0.1%)\n│  │     │  │  └─ ... (1 more children: combined 0.0%, max 0.0%)\n│  │     │  └─ ... (1 more children: combined 0.0%, max 0.0%)"
     }
   ]
 }

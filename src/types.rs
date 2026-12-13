@@ -6,6 +6,7 @@ pub const PIECE_NB: usize = 12;
 #[allow(dead_code)]
 pub const PIECE_TYPE_NB: usize = 6;
 pub const COLOR_NB: usize = 2;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Color {
@@ -280,6 +281,7 @@ impl<T> IndexMut<Square> for [T] {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum MoveType {
     Normal = 0,
     Castling = 1,
@@ -318,24 +320,14 @@ impl Move {
 
     #[inline(always)]
     pub const fn promo_type(self) -> PieceType {
-        match (self.0 >> 12) & 3 {
-            0 => PieceType::Knight,
-            1 => PieceType::Bishop,
-            2 => PieceType::Rook,
-            3 => PieceType::Queen,
-            _ => PieceType::None,
-        }
+        let idx = (((self.0 >> 12) & 3) as u8) + 1;
+        unsafe { std::mem::transmute(idx) }
     }
 
     #[inline(always)]
     pub const fn move_type(self) -> MoveType {
-        match (self.0 >> 14) & 3 {
-            0 => MoveType::Normal,
-            1 => MoveType::Castling,
-            2 => MoveType::EnPassant,
-            3 => MoveType::Promotion,
-            _ => unreachable!(),
-        }
+        let kind = ((self.0 >> 14) & 3) as u8;
+        unsafe { std::mem::transmute(kind) }
     }
 }
 
@@ -360,7 +352,6 @@ impl std::fmt::Display for Move {
 
 #[derive(Copy, Clone)]
 pub struct MoveList {
-    // uninit buffer, only 0..count is used
     moves: [MaybeUninit<Move>; 256],
     pub count: usize,
 }
@@ -399,7 +390,6 @@ impl MoveList {
 
     #[inline(always)]
     pub fn as_slice(&self) -> &[Move] {
-        // MaybeUninit<Move> has same layout as Move
         unsafe { std::slice::from_raw_parts(self.moves.as_ptr() as *const Move, self.count) }
     }
 }
