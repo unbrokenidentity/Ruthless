@@ -126,19 +126,17 @@ fn random_head(seed: u64) -> Box<MultilayerNet> {
     net
 }
 
-fn random_accumulators(seed: u64) -> (Accumulator, ThreatAccumulator) {
+fn random_accumulator(seed: u64) -> Accumulator {
     let mut rng = Rng(seed | 1);
-    let mut psq = Accumulator {
+    let mut acc = Accumulator {
         vals: [[0i16; HIDDEN_SIZE]; 2],
     };
-    let mut threat = ThreatAccumulator::new();
     for side in 0..2 {
         for i in 0..HIDDEN_SIZE {
-            psq.vals[side][i] = rng.centered(1200) as i16;
-            threat.vals[side][i] = rng.centered(600) as i16;
+            acc.vals[side][i] = rng.centered(1200) as i16;
         }
     }
-    (psq, threat)
+    acc
 }
 
 #[test]
@@ -148,7 +146,7 @@ fn pairwise_avx2_matches_scalar() {
         if !is_x86_feature_detected!("avx2") {
             return;
         }
-        let check = |packed_layout: bool, psq: &[i16; HIDDEN_SIZE], threat: &[i16; HIDDEN_SIZE], logical: &[u8; PAIR_COUNT]| {
+        let check = |packed_layout: bool, vals: &[i16; HIDDEN_SIZE], logical: &[u8; PAIR_COUNT]| {
             let mut expected = *logical;
             if packed_layout {
                 for chunk in (0..PAIR_COUNT).step_by(32) {
@@ -159,9 +157,9 @@ fn pairwise_avx2_matches_scalar() {
             }
             let mut actual = [0u8; PAIR_COUNT];
             let nnz = if packed_layout {
-                unsafe { pairwise_side_avx2::<true>(psq, threat, &mut actual) }
+                unsafe { pairwise_side_avx2::<true>(vals, &mut actual) }
             } else {
-                unsafe { pairwise_side_avx2::<false>(psq, threat, &mut actual) }
+                unsafe { pairwise_side_avx2::<false>(vals, &mut actual) }
             };
             assert_eq!(actual, expected, "packed layout: {packed_layout}");
 
@@ -176,12 +174,12 @@ fn pairwise_avx2_matches_scalar() {
 
         let mut rng = Rng(0x5EED);
         for _ in 0..64 {
-            let (psq, threat) = random_accumulators(rng.next());
+            let acc = random_accumulator(rng.next());
             for side in 0..2 {
                 let mut logical = [0u8; PAIR_COUNT];
-                pairwise_side_scalar(&psq.vals[side], &threat.vals[side], &mut logical);
-                check(true, &psq.vals[side], &threat.vals[side], &logical);
-                check(false, &psq.vals[side], &threat.vals[side], &logical);
+                pairwise_side_scalar(&acc.vals[side], &mut logical);
+                check(true, &acc.vals[side], &logical);
+                check(false, &acc.vals[side], &logical);
             }
         }
     }
@@ -197,10 +195,10 @@ fn l1_avx2_matches_scalar() {
         let net = random_head(0xABCD);
         let mut rng = Rng(0x1234);
         for _ in 0..16 {
-            let (psq, threat) = random_accumulators(rng.next());
+            let acc = random_accumulator(rng.next());
             let mut input = [0u8; HIDDEN_SIZE];
-            let nnz0 = pairwise_side_scalar(&psq.vals[0], &threat.vals[0], (&mut input[..PAIR_COUNT]).try_into().unwrap());
-            let nnz1 = pairwise_side_scalar(&psq.vals[1], &threat.vals[1], (&mut input[PAIR_COUNT..]).try_into().unwrap());
+            let nnz0 = pairwise_side_scalar(&acc.vals[0], (&mut input[..PAIR_COUNT]).try_into().unwrap());
+            let nnz1 = pairwise_side_scalar(&acc.vals[1], (&mut input[PAIR_COUNT..]).try_into().unwrap());
             let mut packed_input = [0u8; HIDDEN_SIZE];
             for chunk in (0..HIDDEN_SIZE).step_by(32) {
                 for p in 0..32 {
@@ -256,12 +254,12 @@ fn multilayer_head_simd_matches_scalar() {
     let net = random_head(0x00DD_BA11);
     let mut rng = Rng(0xFEED);
     for _ in 0..32 {
-        let (psq, threat) = random_accumulators(rng.next());
+        let acc = random_accumulator(rng.next());
         let us = (rng.next() & 1) as usize;
         let them = us ^ 1;
         for bucket in 0..NUM_OUTPUT_BUCKETS {
-            let expected = forward_scalar(&psq, &threat, us, them, bucket, &net.head);
-            let actual = forward_multilayer(&psq, &threat.vals[us], &threat.vals[them], us, them, bucket, &net.head);
+            let expected = forward_scalar(&acc, us, them, bucket, &net.head);
+            let actual = forward_multilayer(&acc, us, them, bucket, &net.head);
             assert_eq!(actual, expected, "bucket {bucket}");
         }
     }
@@ -454,6 +452,64 @@ fn threat_lists_are_deterministic_and_unique() {
         rng ^= rng << 17;
         board.make_move(moves.get((rng as usize) % moves.count));
         board.reset_accumulator_stack();
+    }
+}
+
+#[test]
+fn geometry_threat_diffs_match_full_collection() {
+    let mut rng: u64 = 0xCAFE_1234_5678_9ABC;
+    for fen in THREAT_TEST_FENS {
+        let mut board = Board::from_fen(fen).unwrap();
+        for _ in 0..20 {
+            let moves = generate_legal_moves(&board);
+            if moves.count == 0 {
+                break;
+            }
+            for &m in moves.as_slice() {
+                let prev_mailbox = board.piece_on;
+                let captured = prev_mailbox[m.to() as usize];
+                let prev_masks = [
+                    perspective_mask(board.king_square(Color::White), Color::White),
+                    perspective_mask(board.king_square(Color::Black), Color::Black),
+                ];
+                let mut before = [ThreatList::new(), ThreatList::new()];
+                collect_threats(&board, Color::White, &mut before[0]);
+                collect_threats(&board, Color::Black, &mut before[1]);
+
+                let mut subs = [ThreatList::new(), ThreatList::new()];
+                let mut adds = [ThreatList::new(), ThreatList::new()];
+                let undo = board.make_move(m);
+                let after_masks = [
+                    perspective_mask(board.king_square(Color::White), Color::White),
+                    perspective_mask(board.king_square(Color::Black), Color::Black),
+                ];
+                let need = [prev_masks[0] == after_masks[0], prev_masks[1] == after_masks[1]];
+                collect_move_threat_diffs(&prev_mailbox, m, captured, prev_masks, need, &mut subs, &mut adds);
+
+                let mut after = [ThreatList::new(), ThreatList::new()];
+                collect_threats(&board, Color::White, &mut after[0]);
+                collect_threats(&board, Color::Black, &mut after[1]);
+
+                for side in 0..2 {
+                    if need[side] {
+                        let mut sim = before[side].as_slice().to_vec();
+                        for &s in subs[side].as_slice() {
+                            let pos = sim.iter().position(|&x| x == s).expect("missing sub threat");
+                            sim.swap_remove(pos);
+                        }
+                        sim.extend_from_slice(adds[side].as_slice());
+                        sim.sort_unstable();
+                        assert_eq!(sim, after[side].as_slice(), "threat diff mismatch on {m} in {fen} side {side}");
+                    }
+                }
+                board.undo_move(m, undo);
+            }
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            board.make_move(moves.get((rng as usize) % moves.count));
+            board.reset_accumulator_stack();
+        }
     }
 }
 

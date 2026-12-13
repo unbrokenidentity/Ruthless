@@ -1,21 +1,5 @@
-#[allow(unused_imports)]
-use super::simd::{has_avx_vnni, has_avx2, has_avx512_vnni};
-use super::{
-    Accumulator, EVAL_SCALE, FT_SCALE_BITS, HIDDEN_SIZE, L1_INPUT_BLOCKS, L1_OUTPUT_BLOCKS, L1_SHIFT, L1_SIZE, L1_TRANSPOSED_BLOCKS, L2_IN,
-    L2_SIZE, L3_SIZE, MultilayerHead, NUM_OUTPUT_BUCKETS, PAIR_COUNT, QA, QUANT, QUANT_BITS, QUANT_CUBED, QUANT_FOURTH,
-};
-
-pub(super) const PAIRWISE_PACK_ORDER: [usize; 32] = {
-    let mut order = [0usize; 32];
-    let mut i = 0;
-    while i < 8 {
-        order[i] = i;
-        order[8 + i] = 16 + i;
-        order[16 + i] = 8 + i;
-        order[24 + i] = 24 + i;
-        i += 1;
-    }
-    order
+use super::super::{
+    FT_SCALE_BITS, HIDDEN_SIZE, L1_OUTPUT_BLOCKS, L1_SHIFT, L1_SIZE, L1_TRANSPOSED_BLOCKS, L2_IN, L2_SIZE, PAIR_COUNT, QA, QUANT, QUANT_BITS,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -34,244 +18,6 @@ const NNZ_TABLE: [[u16; 8]; 256] = {
     }
     table
 };
-
-pub(super) fn rebuild_l1_transposed(head: &mut MultilayerHead) {
-    for bucket in 0..NUM_OUTPUT_BUCKETS {
-        for input_block in 0..L1_INPUT_BLOCKS {
-            let chunk = input_block / 8;
-            let pos = (input_block % 8) * 4;
-            for output_block in 0..L1_OUTPUT_BLOCKS {
-                let mut block = [0i8; 32];
-                for jj in 0..8 {
-                    let output = output_block * 8 + jj;
-                    for ii in 0..4 {
-                        let input = chunk * 32 + PAIRWISE_PACK_ORDER[pos + ii];
-                        block[jj * 4 + ii] = head.l1_weights[bucket][output][input];
-                    }
-                }
-                head.l1_weights_t[bucket][input_block * L1_OUTPUT_BLOCKS + output_block] = block;
-            }
-        }
-    }
-}
-
-pub(super) fn rebuild_l2_transposed(head: &mut MultilayerHead) {
-    for bucket in 0..NUM_OUTPUT_BUCKETS {
-        for pair in 0..(L2_IN / 2) {
-            let i0 = pair * 2;
-            let i1 = i0 + 1;
-            for half in 0..4 {
-                let mut block = [0i16; 16];
-                for jj in 0..8 {
-                    let out = half * 8 + jj;
-                    block[jj * 2] = head.l2_weights[bucket][out][i0];
-                    block[jj * 2 + 1] = head.l2_weights[bucket][out][i1];
-                }
-                head.l2_weights_t[bucket][pair][half] = block;
-            }
-        }
-    }
-}
-
-#[allow(dead_code)]
-pub(super) fn pairwise_side_scalar(psq: &[i16; HIDDEN_SIZE], threats: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
-    let mut nnz = 0u64;
-    for i in 0..PAIR_COUNT {
-        let a = i32::from(psq[i].wrapping_add(threats[i])).max(0).min(i32::from(QA));
-        let b = i32::from(psq[i + PAIR_COUNT].wrapping_add(threats[i + PAIR_COUNT])).min(i32::from(QA));
-        out[i] = (((a << FT_SCALE_BITS) * b) >> 16).max(0).min(255) as u8;
-        if out[i] != 0 {
-            nnz |= 1u64 << (i / 4);
-        }
-    }
-    nnz
-}
-
-#[allow(dead_code)]
-pub(super) fn l1_forward_scalar(weights: &[[i8; HIDDEN_SIZE]; L1_SIZE], bias: &[i32; L1_SIZE], input: &[u8; HIDDEN_SIZE], out: &mut [i16; L2_IN]) {
-    for j in 0..L1_SIZE {
-        let mut sum = 0i64;
-        for i in 0..HIDDEN_SIZE {
-            sum += i64::from(input[i]) * i64::from(weights[j][i]);
-        }
-        let output = ((sum as i32).wrapping_add(bias[j])) >> L1_SHIFT;
-        let clamped = output.max(0).min(QUANT);
-        out[j] = (clamped << QUANT_BITS) as i16;
-        out[L1_SIZE + j] = (clamped * clamped) as i16;
-    }
-}
-
-#[allow(dead_code)]
-pub(super) fn l2_forward_scalar(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], l2_size: usize, out: &mut [i32; L2_SIZE]) {
-    for j in 0..l2_size {
-        let mut sum = i64::from(bias[j]);
-        for i in 0..L2_IN {
-            sum += i64::from(input[i]) * i64::from(weights[j][i]);
-        }
-        out[j] = sum as i32;
-    }
-}
-
-#[inline(always)]
-fn l3_forward_raw(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE], l2_size: usize) -> i64 {
-    let mut result = i64::from(bias[0]);
-    for i in 0..l2_size {
-        let activated = input[i].max(0).min(QUANT_CUBED);
-        result += i64::from(activated) * i64::from(weights[i][0]);
-    }
-    result
-}
-
-#[cfg(test)]
-fn l3_forward_scalar(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE], l2_size: usize) -> i32 {
-    let result = l3_forward_raw(weights, bias, input, l2_size);
-    (result * i64::from(EVAL_SCALE) / QUANT_FOURTH) as i32
-}
-
-#[cfg(test)]
-pub(super) fn forward_scalar(
-    psq: &Accumulator,
-    threats: &super::ThreatAccumulator,
-    us: usize,
-    them: usize,
-    bucket: usize,
-    head: &MultilayerHead,
-) -> i32 {
-    let mut input = [0u8; HIDDEN_SIZE];
-    pairwise_side_scalar(&psq.vals[us], &threats.vals[us], (&mut input[..PAIR_COUNT]).try_into().unwrap());
-    pairwise_side_scalar(&psq.vals[them], &threats.vals[them], (&mut input[PAIR_COUNT..]).try_into().unwrap());
-
-    let mut l1 = [0i16; L2_IN];
-    l1_forward_scalar(&head.l1_weights[bucket], &head.l1_bias[bucket], &input, &mut l1);
-
-    let mut l2 = [0i32; L2_SIZE];
-    l2_forward_scalar(&head.l2_weights[bucket], &head.l2_bias[bucket], &l1, head.l2_size, &mut l2);
-
-    l3_forward_scalar(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2, head.l2_size)
-}
-
-#[inline(always)]
-fn pairwise_side(psq: &[i16; HIDDEN_SIZE], threats: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
-    {
-        return unsafe { pairwise_side_avx512::<true>(psq, threats, out) };
-    }
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-    {
-        if has_avx2() {
-            return unsafe { pairwise_side_avx2::<true>(psq, threats, out) };
-        }
-    }
-    pairwise_side_scalar(psq, threats, out)
-}
-
-#[inline(always)]
-fn l1_forward(
-    weights: &[[i8; HIDDEN_SIZE]; L1_SIZE],
-    transposed: &[[i8; 32]; L1_TRANSPOSED_BLOCKS],
-    bias: &[i32; L1_SIZE],
-    input: &[u8; HIDDEN_SIZE],
-    nnz: [u64; 2],
-    out: &mut [i16; L2_IN],
-) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
-    {
-        if has_avx512_vnni() {
-            unsafe { l1_forward_avx512_vnni(transposed, bias, input, nnz, out) };
-        } else {
-            unsafe { l1_forward_avx512(transposed, bias, input, nnz, out) };
-        }
-        let _ = weights;
-        return;
-    }
-
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-    {
-        if has_avx2() {
-            if has_avx_vnni() {
-                unsafe { l1_forward_avx2_vnni(transposed, bias, input, nnz, out) };
-            } else {
-                unsafe { l1_forward_avx2(transposed, bias, input, nnz, out) };
-            }
-            return;
-        }
-    }
-
-    let _ = (transposed, nnz);
-    l1_forward_scalar(weights, bias, input, out);
-}
-
-#[inline(always)]
-fn l2_forward(
-    weights: &[[i16; L2_IN]; L2_SIZE],
-    transposed: &[[[i16; 16]; 4]; L2_IN / 2],
-    bias: &[i32; L2_SIZE],
-    input: &[i16; L2_IN],
-    l2_size: usize,
-    out: &mut [i32; L2_SIZE],
-) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
-    {
-        if l2_size == 32 {
-            unsafe { l2_forward_avx512_32(transposed, bias, input, out) };
-        } else {
-            unsafe { l2_forward_avx512_16(transposed, bias, input, out) };
-        }
-        let _ = weights;
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", not(all(target_feature = "avx512f", target_feature = "avx512bw"))))]
-    {
-        if has_avx2() {
-            if l2_size == 32 {
-                unsafe { l2_forward_avx2_32(transposed, bias, input, out) };
-            } else {
-                unsafe { l2_forward_avx2_16(transposed, bias, input, out) };
-            }
-            return;
-        }
-    }
-    let _ = transposed;
-    l2_forward_scalar(weights, bias, input, l2_size, out);
-}
-
-#[repr(C, align(64))]
-struct Align64<T>(T);
-
-pub(super) fn forward_multilayer_raw(
-    psq: &Accumulator,
-    threat_us: &[i16; HIDDEN_SIZE],
-    threat_them: &[i16; HIDDEN_SIZE],
-    us: usize,
-    them: usize,
-    bucket: usize,
-    head: &MultilayerHead,
-) -> i64 {
-    let mut input = Align64([0u8; HIDDEN_SIZE]);
-    let nnz_us = pairwise_side(&psq.vals[us], threat_us, (&mut input.0[..PAIR_COUNT]).try_into().unwrap());
-    let nnz_them = pairwise_side(&psq.vals[them], threat_them, (&mut input.0[PAIR_COUNT..]).try_into().unwrap());
-
-    let mut l1 = Align64([0i16; L2_IN]);
-    l1_forward(&head.l1_weights[bucket], &head.l1_weights_t[bucket], &head.l1_bias[bucket], &input.0, [nnz_us, nnz_them], &mut l1.0);
-
-    let mut l2 = Align64([0i32; L2_SIZE]);
-    l2_forward(&head.l2_weights[bucket], &head.l2_weights_t[bucket], &head.l2_bias[bucket], &l1.0, head.l2_size, &mut l2.0);
-
-    l3_forward_raw(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2.0, head.l2_size)
-}
-
-pub(super) fn forward_multilayer(
-    psq: &Accumulator,
-    threat_us: &[i16; HIDDEN_SIZE],
-    threat_them: &[i16; HIDDEN_SIZE],
-    us: usize,
-    them: usize,
-    bucket: usize,
-    head: &MultilayerHead,
-) -> i32 {
-    let raw = forward_multilayer_raw(psq, threat_us, threat_them, us, them, bucket, head);
-    (raw * i64::from(EVAL_SCALE) / QUANT_FOURTH) as i32
-}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -302,26 +48,18 @@ unsafe fn find_nnz_avx2(nnz: [u64; 2], out: &mut [u16; 136]) -> usize {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
-pub(super) unsafe fn pairwise_side_avx2<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], threats: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
+pub(in crate::nnue) unsafe fn pairwise_side_avx2<const PACKED: bool>(vals: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
     use std::arch::x86_64::*;
     unsafe {
-        debug_assert_eq!(psq.as_ptr() as usize % 32, 0);
-        debug_assert_eq!(threats.as_ptr() as usize % 32, 0);
-        let psq_ptr = psq.as_ptr();
-        let threat_ptr = threats.as_ptr();
+        debug_assert_eq!(vals.as_ptr() as usize % 32, 0);
+        let ptr = vals.as_ptr();
 
         let zero = _mm256_setzero_si256();
         let qa = _mm256_set1_epi16(QA);
 
         let pair = |offset: usize| {
-            let lo = _mm256_add_epi16(
-                _mm256_load_si256(psq_ptr.add(offset) as *const __m256i),
-                _mm256_load_si256(threat_ptr.add(offset) as *const __m256i),
-            );
-            let hi = _mm256_add_epi16(
-                _mm256_load_si256(psq_ptr.add(offset + PAIR_COUNT) as *const __m256i),
-                _mm256_load_si256(threat_ptr.add(offset + PAIR_COUNT) as *const __m256i),
-            );
+            let lo = _mm256_load_si256(ptr.add(offset) as *const __m256i);
+            let hi = _mm256_load_si256(ptr.add(offset + PAIR_COUNT) as *const __m256i);
             let a = _mm256_min_epi16(_mm256_max_epi16(lo, zero), qa);
             let b = _mm256_min_epi16(hi, qa);
             _mm256_mulhi_epi16(_mm256_slli_epi16::<{ FT_SCALE_BITS as i32 }>(a), b)
@@ -350,13 +88,11 @@ pub(super) unsafe fn pairwise_side_avx2<const PACKED: bool>(psq: &[i16; HIDDEN_S
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn pairwise_side_avx512<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], threats: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
+pub(super) unsafe fn pairwise_side_avx512<const PACKED: bool>(vals: &[i16; HIDDEN_SIZE], out: &mut [u8; PAIR_COUNT]) -> u64 {
     use std::arch::x86_64::*;
     unsafe {
-        debug_assert_eq!(psq.as_ptr() as usize % 64, 0);
-        debug_assert_eq!(threats.as_ptr() as usize % 64, 0);
-        let psq_ptr = psq.as_ptr();
-        let threat_ptr = threats.as_ptr();
+        debug_assert_eq!(vals.as_ptr() as usize % 64, 0);
+        let ptr = vals.as_ptr();
 
         let zero = _mm512_setzero_si512();
         let qa = _mm512_set1_epi16(QA);
@@ -367,14 +103,8 @@ unsafe fn pairwise_side_avx512<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], thr
         };
 
         let pair = |offset: usize| {
-            let lo = _mm512_add_epi16(
-                _mm512_load_si512(psq_ptr.add(offset) as *const __m512i),
-                _mm512_load_si512(threat_ptr.add(offset) as *const __m512i),
-            );
-            let hi = _mm512_add_epi16(
-                _mm512_load_si512(psq_ptr.add(offset + PAIR_COUNT) as *const __m512i),
-                _mm512_load_si512(threat_ptr.add(offset + PAIR_COUNT) as *const __m512i),
-            );
+            let lo = _mm512_load_si512(ptr.add(offset) as *const __m512i);
+            let hi = _mm512_load_si512(ptr.add(offset + PAIR_COUNT) as *const __m512i);
             let a = _mm512_min_epi16(_mm512_max_epi16(lo, zero), qa);
             let b = _mm512_min_epi16(hi, qa);
             _mm512_mulhi_epi16(_mm512_slli_epi16::<{ FT_SCALE_BITS as i32 }>(a), b)
@@ -398,7 +128,7 @@ unsafe fn pairwise_side_avx512<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], thr
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
-pub(super) unsafe fn l1_forward_avx2(
+pub(in crate::nnue) unsafe fn l1_forward_avx2(
     weights: &[[i8; 32]; L1_TRANSPOSED_BLOCKS],
     bias: &[i32; L1_SIZE],
     input: &[u8; HIDDEN_SIZE],
@@ -474,7 +204,7 @@ pub(super) unsafe fn l1_forward_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avxvnni")]
 #[allow(dead_code)]
-unsafe fn l1_forward_avx2_vnni(
+pub(super) unsafe fn l1_forward_avx2_vnni(
     weights: &[[i8; 32]; L1_TRANSPOSED_BLOCKS],
     bias: &[i32; L1_SIZE],
     input: &[u8; HIDDEN_SIZE],
@@ -548,7 +278,7 @@ unsafe fn l1_forward_avx2_vnni(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[target_feature(enable = "avx512f,avx512bw,avx2")]
-unsafe fn l1_forward_avx512(
+pub(super) unsafe fn l1_forward_avx512(
     weights: &[[i8; 32]; L1_TRANSPOSED_BLOCKS],
     bias: &[i32; L1_SIZE],
     input: &[u8; HIDDEN_SIZE],
@@ -614,7 +344,7 @@ unsafe fn l1_forward_avx512(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni,avx2")]
-unsafe fn l1_forward_avx512_vnni(
+pub(super) unsafe fn l1_forward_avx512_vnni(
     weights: &[[i8; 32]; L1_TRANSPOSED_BLOCKS],
     bias: &[i32; L1_SIZE],
     input: &[u8; HIDDEN_SIZE],
@@ -689,7 +419,12 @@ unsafe fn l1_forward_avx512_vnni(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
-unsafe fn l2_forward_avx2_16(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+pub(super) unsafe fn l2_forward_avx2_16(
+    transposed: &[[[i16; 16]; 4]; L2_IN / 2],
+    bias: &[i32; L2_SIZE],
+    input: &[i16; L2_IN],
+    out: &mut [i32; L2_SIZE],
+) {
     use std::arch::x86_64::*;
     unsafe {
         let mut acc0 = _mm256_setzero_si256();
@@ -724,7 +459,7 @@ unsafe fn l2_forward_avx2_16(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(dead_code)]
-pub(super) unsafe fn l2_forward_avx2_32(
+pub(in crate::nnue) unsafe fn l2_forward_avx2_32(
     transposed: &[[[i16; 16]; 4]; L2_IN / 2],
     bias: &[i32; L2_SIZE],
     input: &[i16; L2_IN],
@@ -775,7 +510,12 @@ pub(super) unsafe fn l2_forward_avx2_32(
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn l2_forward_avx512_16(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+pub(super) unsafe fn l2_forward_avx512_16(
+    transposed: &[[[i16; 16]; 4]; L2_IN / 2],
+    bias: &[i32; L2_SIZE],
+    input: &[i16; L2_IN],
+    out: &mut [i32; L2_SIZE],
+) {
     use std::arch::x86_64::*;
     unsafe {
         let mut acc0 = _mm512_setzero_si512();
@@ -801,7 +541,12 @@ unsafe fn l2_forward_avx512_16(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f", target_feature = "avx512bw"))]
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn l2_forward_avx512_32(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+pub(super) unsafe fn l2_forward_avx512_32(
+    transposed: &[[[i16; 16]; 4]; L2_IN / 2],
+    bias: &[i32; L2_SIZE],
+    input: &[i16; L2_IN],
+    out: &mut [i32; L2_SIZE],
+) {
     use std::arch::x86_64::*;
     unsafe {
         let mut acc0 = _mm512_setzero_si512();

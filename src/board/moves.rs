@@ -89,76 +89,6 @@ impl Board {
         self.piece_on[to] = piece;
     }
 
-    #[inline(always)]
-    pub(super) fn toggle_pieces_backward(&mut self, m: Move, captured: Piece) {
-        let from = m.from();
-        let to = m.to();
-        match m.move_type() {
-            MoveType::Normal => {
-                let moved = self.piece_on[to];
-                self.move_piece_no_hash(moved, to, from);
-                if captured != Piece::None {
-                    self.put_piece_no_hash(captured, to);
-                }
-            }
-            MoveType::Castling => {
-                let moved = self.piece_on[to];
-                self.move_piece_no_hash(moved, to, from);
-                let (rook_from, rook_to) = castling_rook_squares(to);
-                let rook = self.piece_on[rook_to];
-                self.move_piece_no_hash(rook, rook_to, rook_from);
-            }
-            MoveType::EnPassant => {
-                let moved = self.piece_on[to];
-                self.move_piece_no_hash(moved, to, from);
-                let cap_sq = Square::from_coords(to.file(), from.rank());
-                self.put_piece_no_hash(Piece::new(!moved.color(), PieceType::Pawn), cap_sq);
-            }
-            MoveType::Promotion => {
-                let promo = self.remove_piece_no_hash(to);
-                self.put_piece_no_hash(Piece::new(promo.color(), PieceType::Pawn), from);
-                if captured != Piece::None {
-                    self.put_piece_no_hash(captured, to);
-                }
-            }
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn toggle_pieces_forward(&mut self, m: Move, captured: Piece) {
-        let from = m.from();
-        let to = m.to();
-        match m.move_type() {
-            MoveType::Normal => {
-                let moved = self.piece_on[from];
-                if captured != Piece::None {
-                    self.remove_piece_no_hash(to);
-                }
-                self.move_piece_no_hash(moved, from, to);
-            }
-            MoveType::Castling => {
-                let moved = self.piece_on[from];
-                self.move_piece_no_hash(moved, from, to);
-                let (rook_from, rook_to) = castling_rook_squares(to);
-                let rook = self.piece_on[rook_from];
-                self.move_piece_no_hash(rook, rook_from, rook_to);
-            }
-            MoveType::EnPassant => {
-                let moved = self.piece_on[from];
-                let cap_sq = Square::from_coords(to.file(), from.rank());
-                self.remove_piece_no_hash(cap_sq);
-                self.move_piece_no_hash(moved, from, to);
-            }
-            MoveType::Promotion => {
-                let moved = self.remove_piece_no_hash(from);
-                if captured != Piece::None {
-                    self.remove_piece_no_hash(to);
-                }
-                self.put_piece_no_hash(Piece::new(moved.color(), m.promo_type()), to);
-            }
-        }
-    }
-
     pub fn make_null_move(&mut self) -> UndoState {
         let undo = UndoState {
             castling_rights: self.castling_rights,
@@ -176,19 +106,16 @@ impl Board {
 
         let next_d = self.acc_depth + 1;
         let cur_bases = self.acc_meta[self.acc_depth].bases;
+        let cur_mirrored = self.acc_meta[self.acc_depth].king_mirrored;
         {
             let af = &mut self.acc_meta[next_d];
             af.delta = FeatureDelta::new();
             af.dirty = [true, true];
             af.refresh = [false, false];
             af.bases = cur_bases;
-        }
-        {
-            let tf = &mut self.threat_meta[next_d];
-            tf.dirty = true;
-            tf.threat_base = [next_d, next_d];
-            tf.last_move = Move::NULL;
-            tf.last_captured = Piece::None;
+            af.king_mirrored = cur_mirrored;
+            af.last_move = Move::NULL;
+            af.last_captured = Piece::None;
         }
         self.acc_depth = next_d;
 
@@ -241,7 +168,16 @@ impl Board {
         };
 
         let next_d = self.acc_depth + 1;
-        let mut bases = self.acc_meta[self.acc_depth].bases;
+        let prev_meta = &self.acc_meta[self.acc_depth];
+        let mut bases = prev_meta.bases;
+        let prev_mirrored = prev_meta.king_mirrored;
+        let mut new_mirrored = prev_mirrored;
+        if is_king_move {
+            new_mirrored[us as usize] = to.file() >= 4;
+        }
+
+        self.prev_mailboxes[next_d] = self.piece_on;
+        let prev_pawns = [self.pieces[Piece::WhitePawn], self.pieces[Piece::BlackPawn]];
 
         let delta_npm = if captured != Piece::None || move_type == MoveType::Promotion {
             let cap_val = NON_PAWN_VALUES[captured as usize];
@@ -279,18 +215,8 @@ impl Board {
             bases.set_king(to, us as usize, phase);
             refresh[us as usize] = move_type == MoveType::Castling || bases != old;
         }
-
-        self.acc_meta[next_d].dirty = [true, true];
-        self.acc_meta[next_d].bases = bases;
-        self.acc_meta[next_d].refresh = refresh;
-
-        {
-            let tf = &mut self.threat_meta[next_d];
-            tf.dirty = true;
-            tf.threat_base = [next_d, next_d];
-            tf.last_move = m;
-            tf.last_captured = captured;
-        }
+        refresh[0] |= new_mirrored[0] != prev_mirrored[0];
+        refresh[1] |= new_mirrored[1] != prev_mirrored[1];
 
         self.history[self.hist_len] = self.hash;
         self.hist_len += 1;
@@ -356,7 +282,17 @@ impl Board {
             }
         }
 
-        self.acc_meta[next_d].delta = delta;
+        {
+            let af = &mut self.acc_meta[next_d];
+            af.delta = delta;
+            af.dirty = [true, true];
+            af.refresh = refresh;
+            af.bases = bases;
+            af.king_mirrored = new_mirrored;
+            af.last_move = m;
+            af.last_captured = captured;
+            af.prev_pawns = prev_pawns;
+        }
         self.acc_depth = next_d;
 
         let new_castling = self.castling_rights & CASTLING_RIGHTS_MASK[from as usize] & CASTLING_RIGHTS_MASK[to as usize];

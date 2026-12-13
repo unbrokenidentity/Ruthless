@@ -3,11 +3,13 @@ mod features;
 mod forward;
 mod loader;
 mod simd;
-mod threats;
 #[cfg(test)]
 mod tests;
+mod threats;
 
-pub use accumulator::{Accumulator, FeatureDelta, FinnyEntry, FinnyTable, ThreatAccumulator, refresh_side_with_finny};
+pub use accumulator::{
+    Accumulator, FeatureDelta, FinnyEntry, FinnyTable, refresh_combined_side_with_finny, refresh_side_with_finny,
+};
 pub use features::{FeatureBases, feature_index_side, king_bucket, king_bucket_flip, oriented_piece, perspective_mask, psq_phase};
 #[allow(unused_imports)]
 pub use features::{board_psq_phase, needs_accumulator_refresh};
@@ -15,12 +17,8 @@ pub use features::{board_psq_phase, needs_accumulator_refresh};
 pub use loader::{NetFormat, detect_format};
 #[allow(unused_imports)]
 pub use simd::{prefetch_psq_list, prefetch_threat_delta, prefetch_threat_rows};
-#[allow(unused_imports)]
-pub(crate) use threats::{
-    OccBeforeSliders, SharedThreatScan, append_before_changed_square_threats_both, collect_xray_threat_diffs_both,
-};
 pub use threats::{
-    ThreatList, append_changed_square_threats_both, collect_threats, collect_threats_both_unsorted, collect_threats_unsorted,
+    ThreatList, collect_move_threat_diffs, collect_threats, collect_threats_both_unsorted, collect_threats_unsorted,
 };
 
 use crate::alloc::HugeBuffer;
@@ -196,32 +194,26 @@ pub fn output_bucket(board: &Board) -> usize {
 
 #[inline(always)]
 pub fn evaluate(board: &mut Board) -> i32 {
-    board.ensure_threats_ready();
     board.ensure_accumulator_ready();
     let net = network();
     let bucket = output_bucket(board);
     let us = board.side_to_move as usize;
     let them = us ^ 1;
     if let Some(ml) = net.multilayer.as_deref() {
-        let threat_us = board.threat_side_immut(us);
-        let threat_them = board.threat_side_immut(them);
-        return forward::forward_multilayer(board.accumulator_immut(), threat_us, threat_them, us, them, bucket, &ml.head);
+        return forward::forward_multilayer(board.accumulator_immut(), us, them, bucket, &ml.head);
     }
     simd::evaluate_acc(board.accumulator_immut(), us, them, bucket, net)
 }
 
 #[inline(always)]
 pub fn evaluate_scaled(board: &mut Board, mul: i32, div: i32) -> i32 {
-    board.ensure_threats_ready();
     board.ensure_accumulator_ready();
     let net = network();
     let bucket = output_bucket(board);
     let us = board.side_to_move as usize;
     let them = us ^ 1;
     if let Some(ml) = net.multilayer.as_deref() {
-        let threat_us = board.threat_side_immut(us);
-        let threat_them = board.threat_side_immut(them);
-        let raw = forward::forward_multilayer_raw(board.accumulator_immut(), threat_us, threat_them, us, them, bucket, &ml.head);
+        let raw = forward::forward_multilayer_raw(board.accumulator_immut(), us, them, bucket, &ml.head);
         return ((raw * i64::from(EVAL_SCALE) * i64::from(mul)) / (QUANT_FOURTH * i64::from(div))) as i32;
     }
     simd::evaluate_acc(board.accumulator_immut(), us, them, bucket, net) * mul / div

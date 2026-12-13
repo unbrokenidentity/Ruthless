@@ -2,6 +2,7 @@ mod history;
 mod negamax;
 mod params;
 mod qsearch;
+mod root;
 
 pub use params::*;
 
@@ -23,7 +24,7 @@ pub const CORR_ENTRIES: usize = 16384;
 const MATE_WINDOW: i32 = MATE_SCORE - MAX_PLY as i32;
 const EVAL_SENTINEL: i32 = i32::MIN;
 
-pub type ContHist = [[[[[i16; 64]; 6]; 64]; 12]; 4];
+pub type ContHist = [[[[[i16; 64]; 12]; 64]; 12]; 4];
 pub type MainHistory = [[[[[i16; 64]; 64]; 2]; 2]; 2];
 
 #[derive(Clone, Copy)]
@@ -96,7 +97,7 @@ pub struct Searcher {
     conthist: HugeBox<ContHist>,
     pawn_corr: HugeBox<[[i16; CORR_ENTRIES]; 2]>,
     non_pawn_corr: HugeBox<[[[i16; CORR_ENTRIES]; 2]; 2]>,
-    cont_corr: HugeBox<[[[[i16; 64]; 6]; 64]; 12]>,
+    cont_corr: HugeBox<[[[[i16; 64]; 12]; 64]; 12]>,
     played_moves: [Move; MAX_PLY],
     played_pieces: [Piece; MAX_PLY],
     prev_is_capture: [bool; MAX_PLY],

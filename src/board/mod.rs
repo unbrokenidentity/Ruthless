@@ -7,7 +7,7 @@ mod tests;
 
 use crate::alloc::HugeBox;
 use crate::bitboard::Bitboard;
-use crate::nnue::{Accumulator, FeatureBases, FeatureDelta, ThreatAccumulator};
+use crate::nnue::{Accumulator, FeatureBases, FeatureDelta};
 use crate::search::MAX_PLY;
 use crate::types::{COLOR_NB, Color, Move, MoveType, PIECE_NB, Piece, PieceType, SQUARE_NB, Square};
 use crate::zobrist::fiftymove_key;
@@ -69,15 +69,10 @@ struct AccMeta {
     dirty: [bool; 2],
     refresh: [bool; 2],
     bases: FeatureBases,
-}
-
-#[derive(Copy, Clone)]
-struct ThreatMeta {
-    threat_base: [usize; 2],
-    threat_king_mirrored: [bool; 2],
-    dirty: bool,
+    king_mirrored: [bool; 2],
     last_move: Move,
     last_captured: Piece,
+    prev_pawns: [Bitboard; 2],
 }
 
 #[inline(always)]
@@ -110,9 +105,8 @@ pub struct Board {
     pub hist_len: usize,
     pub root_ply: usize,
     acc_meta: [AccMeta; FRAME_STACK_SIZE],
-    threat_meta: [ThreatMeta; FRAME_STACK_SIZE],
     acc_vals: HugeBox<[Accumulator; FRAME_STACK_SIZE]>,
-    threat_vals: HugeBox<[ThreatAccumulator; FRAME_STACK_SIZE]>,
+    prev_mailboxes: HugeBox<[[Piece; SQUARE_NB]; FRAME_STACK_SIZE]>,
     finny: HugeBox<crate::nnue::FinnyTable>,
     acc_depth: usize,
     has_phase_buckets: bool,
@@ -121,11 +115,11 @@ pub struct Board {
 impl Clone for Board {
     fn clone(&self) -> Self {
         let mut new_acc_vals: HugeBox<[Accumulator; FRAME_STACK_SIZE]> = HugeBox::zeroed();
-        let mut new_threat_vals: HugeBox<[ThreatAccumulator; FRAME_STACK_SIZE]> = HugeBox::zeroed();
+        let mut new_prev_mailboxes: HugeBox<[[Piece; SQUARE_NB]; FRAME_STACK_SIZE]> = HugeBox::zeroed();
         let mut new_finny: HugeBox<crate::nnue::FinnyTable> = HugeBox::zeroed();
         for i in 0..=self.acc_depth {
             new_acc_vals[i] = self.acc_vals[i];
-            new_threat_vals[i] = self.threat_vals[i];
+            new_prev_mailboxes[i] = self.prev_mailboxes[i];
         }
         new_finny.clone_from(&self.finny);
         Self {
@@ -147,9 +141,8 @@ impl Clone for Board {
             hist_len: self.hist_len,
             root_ply: self.root_ply,
             acc_meta: self.acc_meta,
-            threat_meta: self.threat_meta,
             acc_vals: new_acc_vals,
-            threat_vals: new_threat_vals,
+            prev_mailboxes: new_prev_mailboxes,
             finny: new_finny,
             acc_depth: self.acc_depth,
             has_phase_buckets: self.has_phase_buckets,
@@ -187,16 +180,13 @@ impl Board {
                 dirty: [false, false],
                 refresh: [false, false],
                 bases: FeatureBases { base: [0, 0], mask: [0, 0] },
-            }; FRAME_STACK_SIZE],
-            threat_meta: [ThreatMeta {
-                threat_base: [0, 0],
-                threat_king_mirrored: [false, false],
-                dirty: false,
+                king_mirrored: [false, false],
                 last_move: Move::NULL,
                 last_captured: Piece::None,
+                prev_pawns: [Bitboard::EMPTY; 2],
             }; FRAME_STACK_SIZE],
             acc_vals: HugeBox::zeroed(),
-            threat_vals: HugeBox::zeroed(),
+            prev_mailboxes: HugeBox::zeroed(),
             finny: HugeBox::zeroed(),
             acc_depth: 0,
             has_phase_buckets: crate::nnue::network().has_phase_buckets,

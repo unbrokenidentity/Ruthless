@@ -179,80 +179,17 @@ fn debug_game_position() {
     println!("eval white-no-queen (white to move) = {}", evaluate(&mut noq));
 }
 
-fn assert_threat_state(board: &mut Board, weights: &crate::nnue::ThreatWeights, ply: usize, stage: &str) {
-    let mut fresh = crate::nnue::ThreatAccumulator::new();
-    for side in 0..2 {
-        let mut list = crate::nnue::ThreatList::new();
-        crate::nnue::collect_threats_unsorted(board, Color::from_index(side), &mut list);
-        if weights.has_pawn_pairs {
-            crate::pawn_pairs::collect_pawn_pairs_side(board, Color::from_index(side), crate::nnue::TOTAL_THREATS, &mut list);
-        }
-        fresh.refresh_side(side, &list, weights);
-    }
-    for side in 0..2 {
-        assert_eq!(fresh.vals[side], *board.threat_side_immut(side), "{stage}: threat accumulator at ply {ply}, side {side}");
-    }
-}
-
 #[test]
-fn threat_accumulator_roundtrip_random_walk() {
-    let synthetic;
-    let weights: &crate::nnue::ThreatWeights = match crate::nnue::threat_weights() {
-        Some(weights) => weights,
-        None => {
-            synthetic = crate::nnue::ThreatWeights::random(0x51EE_DD00);
-            &synthetic
-        }
-    };
-
-    let mut board = Board::default();
-    board.refresh_threats();
-    assert_threat_state(&mut board, weights, 0, "root");
-
-    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
-    let mut ply = 0;
-    for _ in 0..1000 {
-        let moves = generate_legal_moves(&board);
-        if moves.count == 0 {
-            break;
-        }
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        let m = moves.get((rng as usize) % moves.count);
-
-        let undo = board.make_move(m);
-        board.ensure_threats_ready();
-        assert_threat_state(&mut board, weights, ply, "after make");
-
-        board.undo_move(m, undo);
-        board.ensure_threats_ready();
-        assert_threat_state(&mut board, weights, ply, "after undo");
-        ply += 1;
-    }
-
-    assert!(ply > 500, "the walk should reach a reasonable depth ({ply} plies)");
-}
-
-#[test]
-fn threat_accumulator_handles_king_bucket_changes() {
-    let synthetic;
-    let weights: &crate::nnue::ThreatWeights = match crate::nnue::threat_weights() {
-        Some(weights) => weights,
-        None => {
-            synthetic = crate::nnue::ThreatWeights::random(0xF00D_1234);
-            &synthetic
-        }
-    };
-
+fn accumulator_handles_king_bucket_changes() {
     let mut board = Board::from_fen("4k3/8/8/3n4/4P3/8/8/4K3 w - - 0 1").unwrap();
-    board.ensure_threats_ready();
-    assert_threat_state(&mut board, weights, 0, "root");
+    board.ensure_accumulator_ready();
 
-    for (ply, text) in ["e1d1", "e8d8", "d1c1", "d8c8", "c1b1", "c8d8", "b1b2", "d8e8", "b2a2"].iter().enumerate() {
+    for text in ["e1d1", "e8d8", "d1c1", "d8c8", "c1b1", "c8d8", "b1b2", "d8e8", "b2a2"] {
         play(&mut board, text);
-        board.ensure_threats_ready();
-        assert_threat_state(&mut board, weights, ply, text);
+        board.ensure_accumulator_ready();
+        let mut check = board.clone();
+        check.refresh_accumulator();
+        assert_eq!(board.accumulator().vals, check.accumulator().vals, "mismatch on {text}");
     }
 }
 
@@ -329,23 +266,28 @@ fn accumulator_roundtrip_bench_positions() {
 }
 
 #[test]
-fn threat_accumulator_deferred_king_mirror_cross() {
-    let synthetic;
-    let weights: &crate::nnue::ThreatWeights = match crate::nnue::threat_weights() {
-        Some(weights) => weights,
-        None => {
-            synthetic = crate::nnue::ThreatWeights::random(0xBEEF_CAFE);
-            &synthetic
-        }
-    };
-
+fn accumulator_deferred_king_mirror_cross_and_null_moves() {
     let mut board = Board::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1").unwrap();
-    board.refresh_threats();
+    board.refresh_accumulator();
 
     play(&mut board, "e1c1");
+    let null_undo = board.make_null_move();
     play(&mut board, "a6b5");
-    board.ensure_threats_ready();
-    assert_threat_state(&mut board, weights, 2, "deferred kiwipete castle");
+    board.ensure_accumulator_ready();
+    let mut check = board.clone();
+    check.refresh_accumulator();
+    assert_eq!(board.accumulator().vals, check.accumulator().vals);
+
+    board.undo_null_move(null_undo);
+    board.reset_accumulator_stack();
+    board.refresh_accumulator();
+    play(&mut board, "e1c1");
+    play(&mut board, "a6b5");
+    play(&mut board, "f3f6");
+    board.ensure_accumulator_ready();
+    let mut check2 = board.clone();
+    check2.refresh_accumulator();
+    assert_eq!(board.accumulator().vals, check2.accumulator().vals);
 }
 
 #[test]

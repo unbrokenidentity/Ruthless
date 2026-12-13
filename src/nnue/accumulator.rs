@@ -1,7 +1,7 @@
 use super::features::{FeatureBases, feature_index_side, oriented_piece};
 use super::simd::{
-    add_feature_weights, apply_delta_weights_11_from, apply_delta_weights_12_from, apply_delta_weights_from, apply_psq_lists,
-    apply_threat_delta_from_simd, apply_threat_rows, has_avx2, prefetch_psq_list, refresh_threat_side_simd,
+    add_feature_weights, apply_combined_delta_simd, apply_delta_weights_11_from, apply_delta_weights_12_from, apply_delta_weights_from,
+    apply_psq_lists, has_avx2, prefetch_psq_list, prefetch_threat_delta, refresh_threat_combined_simd,
 };
 use super::threats::ThreatList;
 use super::{HIDDEN_SIZE, NUM_INPUT_BUCKETS, Network, ThreatWeights, network};
@@ -74,41 +74,45 @@ impl Accumulator {
         let sub2 = feature_weights_or_zero(net, subs[1]);
         apply_delta_weights_from(&mut self.vals[side], &src.vals[side], add1, add2, sub1, sub2);
     }
-}
-
-#[repr(C, align(64))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ThreatAccumulator {
-    pub vals: [[i16; HIDDEN_SIZE]; 2],
-}
-
-impl ThreatAccumulator {
-    pub fn new() -> Self {
-        Self { vals: [[0; HIDDEN_SIZE]; 2] }
-    }
-
-    pub fn refresh_side(&mut self, side: usize, list: &ThreatList, weights: &ThreatWeights) {
-        refresh_threat_side_simd(&mut self.vals[side], weights, list.as_slice());
-    }
 
     #[inline(always)]
-    pub fn apply_lists(&mut self, side: usize, weights: &ThreatWeights, subs: &[u16], adds: &[u16]) {
-        let acc = &mut self.vals[side];
-        if !subs.is_empty() {
-            apply_threat_rows(acc, weights, subs, false);
-        }
-        if !adds.is_empty() {
-            apply_threat_rows(acc, weights, adds, true);
-        }
-    }
+    pub fn apply_combined_delta_from_side(
+        &mut self,
+        src: &Accumulator,
+        side: usize,
+        delta: &FeatureDelta,
+        weights: &ThreatWeights,
+        threat_subs: &[u16],
+        threat_adds: &[u16],
+        net: &'static Network,
+    ) {
+        let psq_adds = &delta.adds[side][..delta.add_count[side] as usize];
+        let psq_subs = &delta.subs[side][..delta.sub_count[side] as usize];
 
-    #[inline(always)]
-    pub fn apply_lists_from(&mut self, src: &ThreatAccumulator, side: usize, weights: &ThreatWeights, subs: &[u16], adds: &[u16]) {
-        if apply_threat_delta_from_simd(&mut self.vals[side], &src.vals[side], weights, subs, adds) {
+        if psq_adds.is_empty() && psq_subs.is_empty() && threat_subs.is_empty() && threat_adds.is_empty() {
+            self.vals[side] = src.vals[side];
             return;
         }
-        self.vals[side].copy_from_slice(&src.vals[side]);
-        self.apply_lists(side, weights, subs, adds);
+
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            unsafe {
+                prefetch_psq_list(net, psq_adds);
+                prefetch_psq_list(net, psq_subs);
+            }
+            prefetch_threat_delta(weights, threat_subs, threat_adds);
+        }
+
+        apply_combined_delta_simd(
+            &mut self.vals[side],
+            &src.vals[side],
+            net,
+            psq_adds,
+            psq_subs,
+            weights,
+            threat_subs,
+            threat_adds,
+        );
     }
 }
 
@@ -123,13 +127,13 @@ pub struct FinnyEntry {
 pub type FinnyTable = [[[FinnyEntry; 2]; NUM_INPUT_BUCKETS]; 2];
 
 #[inline(always)]
-pub fn refresh_side_with_finny(
+fn update_finny_entry(
     entry: &mut FinnyEntry,
     board_pieces: &[Bitboard; PIECE_NB],
     bases: &FeatureBases,
     view: usize,
     net: &'static Network,
-    dst: &mut [i16; HIDDEN_SIZE],
+    copy_dst: Option<&mut [i16; HIDDEN_SIZE]>,
 ) {
     if !entry.initialized {
         entry.vals = net.feature_bias.vals;
@@ -169,18 +173,45 @@ pub fn refresh_side_with_finny(
     if add_count > 0 || sub_count > 0 {
         let add_slice = unsafe { std::slice::from_raw_parts(adds.as_ptr().cast::<u16>(), add_count) };
         let sub_slice = unsafe { std::slice::from_raw_parts(subs.as_ptr().cast::<u16>(), sub_count) };
-        apply_psq_lists(&mut entry.vals, dst, net, add_slice, sub_slice);
-    } else {
+        apply_psq_lists(&mut entry.vals, copy_dst, net, add_slice, sub_slice);
+    } else if let Some(dst) = copy_dst {
         *dst = entry.vals;
     }
 }
 
+#[inline(always)]
+pub fn refresh_side_with_finny(
+    entry: &mut FinnyEntry,
+    board_pieces: &[Bitboard; PIECE_NB],
+    bases: &FeatureBases,
+    view: usize,
+    net: &'static Network,
+    dst: &mut [i16; HIDDEN_SIZE],
+) {
+    update_finny_entry(entry, board_pieces, bases, view, net, Some(dst));
+}
+
+#[inline(always)]
+pub fn refresh_combined_side_with_finny(
+    entry: &mut FinnyEntry,
+    board_pieces: &[Bitboard; PIECE_NB],
+    bases: &FeatureBases,
+    view: usize,
+    net: &'static Network,
+    weights: &ThreatWeights,
+    threat_list: &ThreatList,
+    dst: &mut [i16; HIDDEN_SIZE],
+) {
+    update_finny_entry(entry, board_pieces, bases, view, net, None);
+    refresh_threat_combined_simd(dst, &entry.vals, weights, threat_list.as_slice());
+}
+
 #[derive(Copy, Clone)]
 pub struct FeatureDelta {
-    adds: [[u16; 2]; 2],
-    subs: [[u16; 2]; 2],
-    add_count: [u8; 2],
-    sub_count: [u8; 2],
+    pub adds: [[u16; 2]; 2],
+    pub subs: [[u16; 2]; 2],
+    pub add_count: [u8; 2],
+    pub sub_count: [u8; 2],
 }
 
 impl FeatureDelta {

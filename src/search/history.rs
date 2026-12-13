@@ -57,34 +57,22 @@ impl Searcher {
             let p1_move = self.played_moves[ply_idx - 1];
 
             if p1_piece != Piece::None && p1_move != Move::NULL {
-                let p1_pt = p1_piece.piece_type() as usize;
+                let p1_pc = p1_piece as usize;
                 let p1_to = p1_move.to() as usize;
-                if ply_idx >= 2 {
-                    let p2_piece = self.played_pieces[ply_idx - 2];
-                    let p2_move = self.played_moves[ply_idx - 2];
-                    if p2_piece != Piece::None && p2_move != Move::NULL {
-                        cont_term += unsafe {
-                            *self
-                                .cont_corr
-                                .get_unchecked(p2_piece.piece_type() as usize)
-                                .get_unchecked(p2_move.to() as usize)
-                                .get_unchecked(p1_pt)
-                                .get_unchecked(p1_to)
-                        } as i32;
-                    }
-                }
-                if ply_idx >= 4 {
-                    let p4_piece = self.played_pieces[ply_idx - 4];
-                    let p4_move = self.played_moves[ply_idx - 4];
-                    if p4_piece != Piece::None && p4_move != Move::NULL {
-                        cont_term += unsafe {
-                            *self
-                                .cont_corr
-                                .get_unchecked(p4_piece.piece_type() as usize)
-                                .get_unchecked(p4_move.to() as usize)
-                                .get_unchecked(p1_pt)
-                                .get_unchecked(p1_to)
-                        } as i32;
+                for offset in [2usize, 3usize] {
+                    if ply_idx >= offset {
+                        let prev_piece = self.played_pieces[ply_idx - offset];
+                        let prev_move = self.played_moves[ply_idx - offset];
+                        if prev_piece != Piece::None && prev_move != Move::NULL {
+                            cont_term += unsafe {
+                                *self
+                                    .cont_corr
+                                    .get_unchecked(prev_piece as usize)
+                                    .get_unchecked(prev_move.to() as usize)
+                                    .get_unchecked(p1_pc)
+                                    .get_unchecked(p1_to)
+                            } as i32;
+                        }
                     }
                 }
             }
@@ -115,26 +103,18 @@ impl Searcher {
             let p1_move = self.played_moves[ply_idx - 1];
 
             if p1_piece != Piece::None && p1_move != Move::NULL {
-                let p1_pt = p1_piece.piece_type() as usize;
+                let p1_pc = p1_piece as usize;
                 let p1_to = p1_move.to() as usize;
-                if ply_idx >= 2 {
-                    let p2_piece = self.played_pieces[ply_idx - 2];
-                    let p2_move = self.played_moves[ply_idx - 2];
-                    if p2_piece != Piece::None && p2_move != Move::NULL {
-                        update_corr(
-                            &mut self.cont_corr[p2_piece.piece_type() as usize][p2_move.to() as usize][p1_pt][p1_to],
-                            bonus,
-                        );
-                    }
-                }
-                if ply_idx >= 4 {
-                    let p4_piece = self.played_pieces[ply_idx - 4];
-                    let p4_move = self.played_moves[ply_idx - 4];
-                    if p4_piece != Piece::None && p4_move != Move::NULL {
-                        update_corr(
-                            &mut self.cont_corr[p4_piece.piece_type() as usize][p4_move.to() as usize][p1_pt][p1_to],
-                            bonus,
-                        );
+                for offset in [2usize, 3usize] {
+                    if ply_idx >= offset {
+                        let prev_piece = self.played_pieces[ply_idx - offset];
+                        let prev_move = self.played_moves[ply_idx - offset];
+                        if prev_piece != Piece::None && prev_move != Move::NULL {
+                            update_corr(
+                                &mut self.cont_corr[prev_piece as usize][prev_move.to() as usize][p1_pc][p1_to],
+                                bonus,
+                            );
+                        }
                     }
                 }
             }
@@ -143,8 +123,8 @@ impl Searcher {
 
     #[inline(always)]
     pub(super) fn get_conthist(&self, board: &Board, ply: u8, m: Move) -> i32 {
-        let cur_pt = board.piece_on[m.from()].piece_type() as usize;
-        if cur_pt >= 6 {
+        let cur_pc = board.piece_on[m.from()] as usize;
+        if cur_pc >= 12 {
             return 0;
         }
         let cur_to = m.to() as usize;
@@ -160,9 +140,9 @@ impl Searcher {
                         *self
                             .conthist
                             .get_unchecked(layer)
-                            .get_unchecked(prev_piece.piece_type() as usize)
+                            .get_unchecked(prev_piece as usize)
                             .get_unchecked(prev_move.to() as usize)
-                            .get_unchecked(cur_pt)
+                            .get_unchecked(cur_pc)
                             .get_unchecked(cur_to)
                     } as i32;
                 }
@@ -201,10 +181,10 @@ impl Searcher {
     }
 
     pub(super) fn update_conthist(&mut self, ply: u8, cur_piece: Piece, m: Move, bonus: i32) {
-        if cur_piece == Piece::None {
+        let cur_pc = cur_piece as usize;
+        if cur_pc >= 12 {
             return;
         }
-        let cur_pt = cur_piece.piece_type() as usize;
         let cur_to = m.to() as usize;
         let ply_idx = ply as usize;
         for (layer, &offset) in CONT_OFFSETS.iter().enumerate() {
@@ -214,7 +194,7 @@ impl Searcher {
                 let prev_move = self.played_moves[prev_idx];
                 if prev_piece != Piece::None && prev_move != Move::NULL {
                     update_history_i16(
-                        &mut self.conthist[layer][prev_piece.piece_type() as usize][prev_move.to() as usize][cur_pt][cur_to],
+                        &mut self.conthist[layer][prev_piece as usize][prev_move.to() as usize][cur_pc][cur_to],
                         bonus,
                     );
                 }

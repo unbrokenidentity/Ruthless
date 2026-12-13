@@ -206,8 +206,9 @@ pub fn pawn_move_endpoints(m: Move, moving_piece_before: Piece, captured: Piece)
     PawnDiff { removed, removed_len, added }
 }
 
-pub fn append_move_pawn_pair_diffs(
-    board: &Board,
+pub fn append_move_pawn_pair_diffs_from_pawns(
+    mut w_keep: Bitboard,
+    mut b_keep: Bitboard,
     m: Move,
     moving_piece_before: Piece,
     captured: Piece,
@@ -226,9 +227,6 @@ pub fn append_move_pawn_pair_diffs(
     if diff.removed_len == 0 && diff.added.is_none() {
         return;
     }
-
-    let mut w_keep = board.pieces[Piece::WhitePawn];
-    let mut b_keep = board.pieces[Piece::BlackPawn];
 
     if board_is_after_move {
         if let Some((sq, c)) = diff.added {
@@ -287,6 +285,34 @@ pub fn append_move_pawn_pair_diffs(
             push_pair_both(masks, need, a_sq, a_col, sq, Color::Black, base_offset, adds);
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn append_move_pawn_pair_diffs(
+    board: &Board,
+    m: Move,
+    moving_piece_before: Piece,
+    captured: Piece,
+    board_is_after_move: bool,
+    masks: [u8; 2],
+    need: [bool; 2],
+    base_offset: usize,
+    subs: &mut [ThreatList; 2],
+    adds: &mut [ThreatList; 2],
+) {
+    append_move_pawn_pair_diffs_from_pawns(
+        board.pieces[Piece::WhitePawn],
+        board.pieces[Piece::BlackPawn],
+        m,
+        moving_piece_before,
+        captured,
+        board_is_after_move,
+        masks,
+        need,
+        base_offset,
+        subs,
+        adds,
+    );
 }
 
 #[cfg(test)]

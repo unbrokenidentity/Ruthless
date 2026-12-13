@@ -1,5 +1,5 @@
 use super::history::update_history_i16;
-use super::{MAX_PLY, MATE_SCORE, Searcher, gives_check_after_move, score_from_tt, score_to_tt};
+use super::{MATE_SCORE, MAX_PLY, Searcher, gives_check_after_move, score_from_tt, score_to_tt};
 use crate::attacks::LINE;
 use crate::bitboard::Bitboard;
 use crate::board::{Board, noisy_victim_index};
@@ -28,18 +28,23 @@ impl Searcher {
 
         let mut tt_move = Move::NULL;
         let mut tt_raw_eval = crate::tt::RAW_EVAL_NONE;
+        let mut tt_score = 0;
+        let mut tt_flag = TTFlag::None;
+        let mut has_tt = false;
         let is_pv = beta - alpha > 1;
 
         if let Some(entry) = self.tt.probe(board.tt_hash) {
+            has_tt = true;
             tt_move = entry.best_move;
             tt_raw_eval = entry.raw_eval;
+            tt_flag = entry.flag;
+            tt_score = score_from_tt(entry.score, ply);
 
             if !is_pv {
-                let s = score_from_tt(entry.score, ply);
-                match entry.flag {
-                    TTFlag::Exact => return s,
-                    TTFlag::LowerBound if s >= beta => return s,
-                    TTFlag::UpperBound if s <= alpha => return s,
+                match tt_flag {
+                    TTFlag::Exact => return tt_score,
+                    TTFlag::LowerBound if tt_score >= beta => return tt_score,
+                    TTFlag::UpperBound if tt_score <= alpha => return tt_score,
                     _ => {}
                 }
             }
@@ -70,18 +75,24 @@ impl Searcher {
                 self.prefetch_corr(board);
                 evaluate(board)
             };
-            stand_pat = self.corrected_eval(board, ply, raw_eval);
+            let corrected = self.corrected_eval(board, ply, raw_eval);
+            stand_pat = corrected;
+            if has_tt {
+                let refines = match tt_flag {
+                    TTFlag::Exact => true,
+                    TTFlag::LowerBound => tt_score > stand_pat,
+                    TTFlag::UpperBound => tt_score < stand_pat,
+                    TTFlag::None => false,
+                };
+                if refines {
+                    stand_pat = tt_score.clamp(-MATE_SCORE + 100, MATE_SCORE - 100);
+                }
+            }
             if stand_pat >= beta {
-                let raw_eval_i16 = raw_eval.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
-                self.tt.store(
-                    board.tt_hash,
-                    score_to_tt(stand_pat, ply),
-                    0,
-                    TTFlag::LowerBound,
-                    Move::NULL,
-                    raw_eval_i16,
-                    false,
-                );
+                if !has_tt {
+                    let raw_eval_i16 = raw_eval.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16;
+                    self.tt.store_eval(board.tt_hash, raw_eval_i16);
+                }
                 return stand_pat;
             }
             alpha = alpha.max(stand_pat);
@@ -249,6 +260,12 @@ impl Searcher {
             }
         }
 
+        let prev_move = if ply > 0 && (ply as usize) < MAX_PLY {
+            self.played_moves[(ply - 1) as usize]
+        } else {
+            Move::NULL
+        };
+
         let mut picker_buf = std::mem::MaybeUninit::<MovePicker>::uninit();
         let picker = MovePicker::init_qsearch_in_place(&mut picker_buf, tt_move, in_check);
         let mut best_score = stand_pat;
@@ -283,8 +300,9 @@ impl Searcher {
                 if cap_pt == PieceType::None {
                     continue;
                 }
+                let is_recapture = prev_move != Move::NULL && m.to() == prev_move.to();
                 let gain = crate::eval::PIECE_VALUES[cap_pt as usize];
-                if stand_pat + gain + 200 < alpha {
+                if !is_recapture && stand_pat + gain + 200 < alpha {
                     continue;
                 }
 
