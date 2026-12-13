@@ -139,56 +139,58 @@ impl ThreadPool {
             let results_clone = Arc::clone(&results);
             let total_threads = target_num;
 
-            let handle = thread::spawn(move || {
-                bind_thread(id);
-                let mut helper = Searcher::new(tt_clone, stop_clone, id, total_threads, nodes_clone);
+            let handle = thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    bind_thread(id);
+                    let mut helper = Searcher::new(tt_clone, stop_clone, id, total_threads, nodes_clone);
 
-                let mut last_gen = 0;
-                loop {
-                    let mut state = state_clone.0.lock().unwrap();
-                    // wake up only if generation changed and we are no longer idle
-                    while state.generation == last_gen || matches!(state.command, Command::Idle) {
-                        if matches!(state.command, Command::Exit) {
-                            return;
-                        }
-                        state = state_clone.1.wait(state).unwrap();
-                    }
-                    last_gen = state.generation;
-
-                    let command = state.command.clone();
-                    drop(state);
-
-                    match command {
-                        Command::Search(params) => {
-                            if params.clear_histories {
-                                helper.clear_histories();
+                    let mut last_gen = 0;
+                    loop {
+                        let mut state = state_clone.0.lock().unwrap();
+                        // wake up only if generation changed and we are no longer idle
+                        while state.generation == last_gen || matches!(state.command, Command::Idle) {
+                            if matches!(state.command, Command::Exit) {
+                                return;
                             }
-                            let mut board_clone = params.board;
-                            helper.stop = Arc::clone(&params.stop);
-                            helper.node_limit = params.node_limit;
-                            helper.search_helper(&mut board_clone, params.depth, params.soft_time);
+                            state = state_clone.1.wait(state).unwrap();
+                        }
+                        last_gen = state.generation;
 
-                            if helper.completed_depth > 0 && helper.root_best_move != Move::NULL {
-                                let mut pv = helper.extract_pv(&mut board_clone, helper.completed_depth);
-                                if pv.first() != Some(&helper.root_best_move) {
-                                    pv.clear();
-                                    pv.push(helper.root_best_move);
+                        let command = state.command.clone();
+                        drop(state);
+
+                        match command {
+                            Command::Search(params) => {
+                                if params.clear_histories {
+                                    helper.clear_histories();
                                 }
-                                results_clone.lock().unwrap()[id] = Some(SearchResult {
-                                    best_move: helper.root_best_move,
-                                    score: helper.root_score,
-                                    depth: helper.completed_depth,
-                                    pv,
-                                });
-                            }
+                                let mut board_clone = params.board;
+                                helper.stop = Arc::clone(&params.stop);
+                                helper.node_limit = params.node_limit;
+                                helper.search_helper(&mut board_clone, params.depth, params.soft_time);
 
-                            active_clone.fetch_sub(1, Ordering::Release);
+                                if helper.completed_depth > 0 && helper.root_best_move != Move::NULL {
+                                    let mut pv = helper.extract_pv(&mut board_clone, helper.completed_depth);
+                                    if pv.first() != Some(&helper.root_best_move) {
+                                        pv.clear();
+                                        pv.push(helper.root_best_move);
+                                    }
+                                    results_clone.lock().unwrap()[id] = Some(SearchResult {
+                                        best_move: helper.root_best_move,
+                                        score: helper.root_score,
+                                        depth: helper.completed_depth,
+                                        pv,
+                                    });
+                                }
+
+                                active_clone.fetch_sub(1, Ordering::Release);
+                            }
+                            Command::Exit => return,
+                            Command::Idle => unreachable!(),
                         }
-                        Command::Exit => return,
-                        Command::Idle => unreachable!(),
                     }
-                }
-            });
+                }).expect("failed to spawn helper thread");
 
             self.handles.push(handle);
         }

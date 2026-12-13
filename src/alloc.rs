@@ -89,14 +89,14 @@ impl<T> Deref for HugeBox<T> {
 
     #[inline(always)]
     fn deref(&self) -> &T {
-        &self.buffer[0]
+        unsafe { &*self.buffer.ptr.as_ptr() }
     }
 }
 
 impl<T> DerefMut for HugeBox<T> {
     #[inline(always)]
     fn deref_mut(&mut self) -> &mut T {
-        &mut self.buffer[0]
+        unsafe { &mut *self.buffer.ptr.as_ptr() }
     }
 }
 

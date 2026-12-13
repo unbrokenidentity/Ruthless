@@ -2,9 +2,9 @@ use std::mem::MaybeUninit;
 
 
 use crate::bitboard::Bitboard;
-use crate::board::{Board, noisy_victim_index};
+use crate::board::Board;
 use crate::eval::PIECE_VALUES;
-use crate::movegen::{generate_noisy_pseudo, generate_quiet_pseudo};
+use crate::movegen::{generate_noisy_pseudo, generate_qsearch_noisy_pseudo, generate_quiet_pseudo};
 use crate::search::{ContHist, MAX_PLY};
 use crate::see::see;
 use crate::types::{Move, MoveList, MoveType, Piece, PieceType};
@@ -34,8 +34,6 @@ pub struct MovePicker {
     scores: [MaybeUninit<i32>; 256],
     hists: [MaybeUninit<i32>; 256],
     cur_idx: usize,
-    // bad captures buffer
-    bad_noisy: [MaybeUninit<(Move, i32)>; 64],
     bad_noisy_count: usize,
     pawn_threats: Option<Bitboard>,
     qsearch: bool,
@@ -52,7 +50,10 @@ pub struct MovePicker {
     pub last_good_noisy: bool,
     pub last_hist: i32,
     pub last_has_hist: bool,
+    // see threshold for the last returned move
+    pub last_see_threshold: i32,
     delta_threshold: i32,
+    see_threshold: i32,
     skip_quiets: bool,
 }
 
@@ -69,7 +70,6 @@ impl MovePicker {
             scores: [MaybeUninit::uninit(); 256],
             hists: [MaybeUninit::uninit(); 256],
             cur_idx: 0,
-            bad_noisy: [MaybeUninit::uninit(); 64],
             bad_noisy_count: 0,
             pawn_threats: None,
             qsearch: false,
@@ -83,7 +83,9 @@ impl MovePicker {
             last_good_noisy: false,
             last_hist: 0,
             last_has_hist: false,
+            last_see_threshold: 0,
             delta_threshold: i32::MIN,
+            see_threshold: 0,
             skip_quiets: false,
         }
     }
@@ -118,7 +120,9 @@ impl MovePicker {
             std::ptr::addr_of_mut!((*p).last_good_noisy).write(false);
             std::ptr::addr_of_mut!((*p).last_hist).write(0);
             std::ptr::addr_of_mut!((*p).last_has_hist).write(false);
+            std::ptr::addr_of_mut!((*p).last_see_threshold).write(0);
             std::ptr::addr_of_mut!((*p).delta_threshold).write(i32::MIN);
+            std::ptr::addr_of_mut!((*p).see_threshold).write(0);
             std::ptr::addr_of_mut!((*p).skip_quiets).write(false);
             slot.assume_init_mut()
         }
@@ -148,7 +152,9 @@ impl MovePicker {
             std::ptr::addr_of_mut!((*p).last_good_noisy).write(false);
             std::ptr::addr_of_mut!((*p).last_hist).write(0);
             std::ptr::addr_of_mut!((*p).last_has_hist).write(false);
+            std::ptr::addr_of_mut!((*p).last_see_threshold).write(0);
             std::ptr::addr_of_mut!((*p).delta_threshold).write(i32::MIN);
+            std::ptr::addr_of_mut!((*p).see_threshold).write(0);
             std::ptr::addr_of_mut!((*p).skip_quiets).write(false);
             slot.assume_init_mut()
         }
@@ -180,7 +186,6 @@ impl MovePicker {
             scores: [MaybeUninit::uninit(); 256],
             hists: [MaybeUninit::uninit(); 256],
             cur_idx: 0,
-            bad_noisy: [MaybeUninit::uninit(); 64],
             bad_noisy_count: 0,
             pawn_threats: None,
             qsearch: true,
@@ -194,7 +199,9 @@ impl MovePicker {
             last_good_noisy: false,
             last_hist: 0,
             last_has_hist: false,
+            last_see_threshold: 0,
             delta_threshold: i32::MIN,
+            see_threshold: 0,
             skip_quiets: false,
         }
     }
@@ -252,8 +259,7 @@ impl MovePicker {
         }
         if piece.piece_type() == PieceType::King || m.move_type() == MoveType::EnPassant {
             self.ensure_checkers(board);
-            self.ensure_pinned(board);
-            return board.is_legal_with(m, self.checkers, self.pinned);
+            return board.is_legal_with(m, self.checkers, Bitboard::EMPTY);
         }
 
         self.ensure_checkers(board);
@@ -273,8 +279,9 @@ impl MovePicker {
     }
 
     #[inline(always)]
-    pub fn set_delta_threshold(&mut self, threshold: i32) {
-        self.delta_threshold = threshold;
+    pub fn set_qsearch_thresholds(&mut self, delta_threshold: i32, see_threshold: i32) {
+        self.delta_threshold = delta_threshold;
+        self.see_threshold = see_threshold;
     }
 
     #[inline(always)]
@@ -298,6 +305,7 @@ impl MovePicker {
             match self.stage {
                 Stage::TTMove => {
                     self.stage = Stage::GenerateNoisy;
+                    self.last_see_threshold = 0;
                     let m = self.tt_move;
                     if m != Move::NULL {
                         let is_qsearch_ok = if self.qsearch {
@@ -313,30 +321,48 @@ impl MovePicker {
                         if is_qsearch_ok
                             && self.is_pseudo_legal_any(board, m)
                             && self.is_legal_tt(board, m)
-                            && (!self.qsearch || see(board, m, 0))
                         {
-                            // assume good see for tt move
-                            self.last_see_ge_zero = true;
-                            return Some(m);
+                            let (passed_see, req_see) = if self.qsearch
+                                && self.see_threshold > 0
+                                && m.move_type() != MoveType::Promotion
+                            {
+                                if see(board, m, self.see_threshold) {
+                                    (true, self.see_threshold)
+                                } else if self.gives_check(board, m) && see(board, m, 0) {
+                                    (true, 0)
+                                } else {
+                                    (false, 0)
+                                }
+                            } else {
+                                (!self.qsearch || see(board, m, 0), 0)
+                            };
+                            if passed_see {
+                                self.last_see_ge_zero = true;
+                                self.last_see_threshold = req_see;
+                                return Some(m);
+                            }
                         }
                     }
                 }
                 Stage::GenerateNoisy => {
                     self.moves.count = 0;
-                    generate_noisy_pseudo(board, &mut self.moves);
+                    if self.qsearch {
+                        generate_qsearch_noisy_pseudo(board, self.delta_threshold, &mut self.moves);
+                    } else {
+                        generate_noisy_pseudo(board, &mut self.moves);
+                    }
                     self.score_noisy(board, noisy_history);
                     self.cur_idx = 0;
                     self.stage = Stage::GoodNoisy;
                 }
                 Stage::GoodNoisy => {
                     while self.cur_idx < self.moves.count {
-                        let (m, hist) = self.pick_best();
+                        let (m, hist) = if self.qsearch {
+                            self.pick_best::<true>()
+                        } else {
+                            self.pick_best::<false>()
+                        };
                         if m == self.tt_move {
-                            continue;
-                        }
-
-                        // skip underpromotions in qsearch
-                        if self.qsearch && m.move_type() == MoveType::Promotion && m.promo_type() != PieceType::Queen {
                             continue;
                         }
 
@@ -350,17 +376,35 @@ impl MovePicker {
                             }
                         }
 
-                        // split captures at see 0
-                        if see(board, m, 0) {
+                        let (passed_see, req_see) = if self.qsearch
+                            && self.see_threshold > 0
+                            && m.move_type() != MoveType::Promotion
+                        {
+                            if see(board, m, self.see_threshold) {
+                                (true, self.see_threshold)
+                            } else if self.gives_check(board, m) && see(board, m, 0) {
+                                (true, 0)
+                            } else {
+                                (false, 0)
+                            }
+                        } else {
+                            (see(board, m, 0), 0)
+                        };
+
+                        if passed_see {
                             if self.is_legal(board, m) {
                                 self.last_see_ge_zero = true;
+                                self.last_see_threshold = req_see;
                                 self.last_good_noisy = true;
-                                self.last_hist = hist;
-                                self.last_has_hist = true;
+                                if !self.qsearch {
+                                    self.last_hist = hist;
+                                    self.last_has_hist = true;
+                                }
                                 return Some(m);
                             }
-                        } else if !self.qsearch && self.bad_noisy_count < self.bad_noisy.len() {
-                            self.bad_noisy[self.bad_noisy_count].write((m, hist));
+                        } else if !self.qsearch {
+                            self.moves.set(self.bad_noisy_count, m);
+                            self.hists[self.bad_noisy_count].write(hist);
                             self.bad_noisy_count += 1;
                         }
                     }
@@ -402,24 +446,28 @@ impl MovePicker {
                     }
                 }
                 Stage::GenerateQuiets => {
-                    self.moves.count = 0;
+                    self.moves.count = self.bad_noisy_count;
                     generate_quiet_pseudo(board, &mut self.moves);
-                    self.score_quiets(board, history, pawn_history, conthist, ply, played_pieces, played_moves);
-                    self.cur_idx = 0;
+                    if self.skip_quiets {
+                        self.score_quiet_checks_only(board, history, pawn_history, conthist, ply, played_pieces, played_moves);
+                    } else {
+                        self.score_quiets(board, history, pawn_history, conthist, ply, played_pieces, played_moves);
+                    }
+                    self.cur_idx = self.bad_noisy_count;
                     self.stage = Stage::Quiets;
                 }
                 Stage::Quiets => {
                     if self.skip_quiets {
                         while self.cur_idx < self.moves.count {
                             let m = self.moves.get(self.cur_idx);
-                            let hist = unsafe { self.hists[self.cur_idx].assume_init() };
+                            let packed = unsafe { self.hists[self.cur_idx].assume_init() };
                             self.cur_idx += 1;
                             if m == self.tt_move || m == self.killers[0] || m == self.killers[1] || m == self.counter_move {
                                 continue;
                             }
-                            if self.gives_check(board, m) && self.is_legal(board, m) {
+                            if (packed & 1) != 0 && self.is_legal(board, m) {
                                 self.last_see_ge_zero = true;
-                                self.last_hist = hist;
+                                self.last_hist = packed >> 1;
                                 self.last_has_hist = true;
                                 return Some(m);
                             }
@@ -429,13 +477,13 @@ impl MovePicker {
                         continue;
                     }
                     while self.cur_idx < self.moves.count {
-                        let (m, hist) = self.pick_best();
+                        let (m, packed) = self.pick_best::<false>();
                         if m == self.tt_move || m == self.killers[0] || m == self.killers[1] || m == self.counter_move {
                             continue;
                         }
                         if self.is_legal(board, m) {
                             self.last_see_ge_zero = true;
-                            self.last_hist = hist;
+                            self.last_hist = packed >> 1;
                             self.last_has_hist = true;
                             return Some(m);
                         }
@@ -445,7 +493,8 @@ impl MovePicker {
                 }
                 Stage::BadNoisy => {
                     while self.cur_idx < self.bad_noisy_count {
-                        let (m, hist) = unsafe { self.bad_noisy[self.cur_idx].assume_init() };
+                        let m = self.moves.get(self.cur_idx);
+                        let hist = unsafe { self.hists[self.cur_idx].assume_init() };
                         self.cur_idx += 1;
                         if m != self.tt_move && self.is_legal(board, m) {
                             self.last_see_ge_zero = false;
@@ -462,28 +511,52 @@ impl MovePicker {
     }
 
     #[inline(always)]
-    fn pick_best(&mut self) -> (Move, i32) {
-        let mut best_score = unsafe { self.scores[self.cur_idx].assume_init() };
-        let mut best_idx = self.cur_idx;
+    fn pick_best<const QSEARCH: bool>(&mut self) -> (Move, i32) {
+        let mut i = self.cur_idx;
+        let count = self.moves.count;
+        let s0 = unsafe { self.scores[i].assume_init() };
+        let mut best0 = ((s0 as i64) << 16) | ((255 - i) as i64);
+        i += 1;
 
-        let mut i = self.cur_idx + 1;
-        while i < self.moves.count {
-            let s = unsafe { self.scores[i].assume_init() };
-            if s > best_score {
-                best_score = s;
-                best_idx = i;
-            }
+        if i < count {
+            let s1 = unsafe { self.scores[i].assume_init() };
+            let mut best1 = ((s1 as i64) << 16) | ((255 - i) as i64);
             i += 1;
+
+            while i + 1 < count {
+                let a = unsafe { self.scores[i].assume_init() };
+                let b = unsafe { self.scores[i + 1].assume_init() };
+                let cand0 = ((a as i64) << 16) | ((255 - i) as i64);
+                let cand1 = ((b as i64) << 16) | ((254 - i) as i64);
+                best0 = best0.max(cand0);
+                best1 = best1.max(cand1);
+                i += 2;
+            }
+
+            if i < count {
+                let a = unsafe { self.scores[i].assume_init() };
+                let cand = ((a as i64) << 16) | ((255 - i) as i64);
+                best0 = best0.max(cand);
+            }
+
+            best0 = best0.max(best1);
         }
 
+        let best_idx = 255 - (best0 & 255) as usize;
         if best_idx != self.cur_idx {
             self.scores.swap(self.cur_idx, best_idx);
-            self.hists.swap(self.cur_idx, best_idx);
+            if !QSEARCH {
+                self.hists.swap(self.cur_idx, best_idx);
+            }
             self.moves.swap(self.cur_idx, best_idx);
         }
 
         let m = self.moves.get(self.cur_idx);
-        let hist = unsafe { self.hists[self.cur_idx].assume_init() };
+        let hist = if QSEARCH {
+            0
+        } else {
+            unsafe { self.hists[self.cur_idx].assume_init() }
+        };
         self.cur_idx += 1;
         (m, hist)
     }
@@ -493,41 +566,10 @@ impl MovePicker {
             return;
         }
 
-        // qsearch discards captures below the delta threshold later anyway, so
-        // drop them before scoring; the compaction keeps the original order.
-        // underpromotions are never searched in qsearch either.
-        if self.qsearch && self.delta_threshold > i32::MIN {
-            let threshold = self.delta_threshold;
-            let mut write = 0usize;
-            for read in 0..self.moves.count {
-                let m = self.moves.get(read);
-                let keep = if m.move_type() == MoveType::Promotion {
-                    m.promo_type() == PieceType::Queen
-                } else {
-                    let cap_pt = match m.move_type() {
-                        MoveType::EnPassant => PieceType::Pawn,
-                        _ => board.piece_on[m.to()].piece_type(),
-                    };
-                    cap_pt != PieceType::None && crate::eval::PIECE_VALUES[cap_pt as usize] >= threshold
-                };
-                if keep {
-                    if write != read {
-                        self.moves.set(write, m);
-                    }
-                    write += 1;
-                }
-            }
-            self.moves.count = write;
-            if write == 0 {
-                return;
-            }
-        }
-
         // a single capture needs no ordering and qsearch never reads the
         // history value, so skip the expensive scoring entirely
         if self.qsearch && self.moves.count == 1 {
             self.scores[0].write(0);
-            self.hists[0].write(0);
             return;
         }
 
@@ -537,19 +579,28 @@ impl MovePicker {
             let m = self.moves.get(i);
             let attacker = board.piece_on[m.from()];
             let captured = board.piece_on[m.to()];
-            let victim_pt = match m.move_type() {
-                MoveType::EnPassant => PieceType::Pawn,
-                MoveType::Promotion => m.promo_type(),
-                _ => captured.piece_type(),
+            let (victim_pt, hist_victim) = match m.move_type() {
+                MoveType::EnPassant => (PieceType::Pawn, PieceType::Pawn as usize),
+                MoveType::Promotion => {
+                    let cap_pt = captured.piece_type();
+                    let hv = if cap_pt == PieceType::None {
+                        PieceType::Pawn as usize
+                    } else {
+                        cap_pt as usize
+                    };
+                    (m.promo_type(), hv)
+                }
+                _ => {
+                    let pt = captured.piece_type();
+                    (pt, pt as usize)
+                }
             };
-            let hist_victim = noisy_victim_index(board, m);
 
             let to_threatened = pawn_threats.contains(m.to()) as usize;
 
             let attacker_idx = attacker as usize;
             let victim_idx = victim_pt as usize;
 
-            // bounds check before indexing
             if attacker_idx < 12 && victim_idx < 6 {
                 let mvv_lva = PIECE_VALUES[victim_idx] * 12 - PIECE_VALUES[attacker.piece_type() as usize];
                 let hist = noisy_history[attacker_idx][m.to() as usize][hist_victim][to_threatened] as i32;
@@ -563,10 +614,14 @@ impl MovePicker {
                 }
 
                 self.scores[i].write(score);
-                self.hists[i].write(hist);
+                if !self.qsearch {
+                    self.hists[i].write(hist);
+                }
             } else {
                 self.scores[i].write(0);
-                self.hists[i].write(0);
+                if !self.qsearch {
+                    self.hists[i].write(0);
+                }
             }
         }
     }
@@ -581,16 +636,15 @@ impl MovePicker {
         played_pieces: &[Piece; MAX_PLY],
         played_moves: &[Move; MAX_PLY],
     ) {
-        if self.moves.count == 0 {
+        let start = self.bad_noisy_count;
+        if self.moves.count == start {
             return;
         }
 
-        // the quiet stages skip the tt move without scoring it, so remove it
-        // first; compaction preserves the order
         {
             let tt = self.tt_move;
-            let mut write = 0usize;
-            for read in 0..self.moves.count {
+            let mut write = start;
+            for read in start..self.moves.count {
                 let m = self.moves.get(read);
                 if m == tt {
                     continue;
@@ -601,7 +655,7 @@ impl MovePicker {
                 write += 1;
             }
             self.moves.count = write;
-            if write == 0 {
+            if write == start {
                 return;
             }
         }
@@ -612,7 +666,7 @@ impl MovePicker {
         let offsets = [1usize, 2, 4, 6];
         let ply_idx = ply as usize;
 
-        let mut cont_slices: [&[[i16; 64]; 12]; 4] = [&conthist[0][0][0]; 4];
+        let mut cont_slices: [&[[i16; 64]; 6]; 4] = [&conthist[0][0][0]; 4];
         let mut cont_len = 0usize;
         for (layer, &offset) in offsets.iter().enumerate() {
             if ply_idx >= offset {
@@ -620,7 +674,7 @@ impl MovePicker {
                 let prev_piece = played_pieces[prev_idx];
                 let prev_move = played_moves[prev_idx];
                 if prev_piece != Piece::None && prev_move != Move::NULL {
-                    cont_slices[cont_len] = &conthist[layer][prev_piece as usize][prev_move.to() as usize];
+                    cont_slices[cont_len] = &conthist[layer][prev_piece.piece_type() as usize][prev_move.to() as usize];
                     cont_len += 1;
                 }
             }
@@ -628,7 +682,7 @@ impl MovePicker {
 
         let check_squares = *self.check_squares.get_or_insert_with(|| board.check_squares());
 
-        for i in 0..self.moves.count {
+        for i in start..self.moves.count {
             let m = self.moves.get(i);
             let from = m.from();
             let to = m.to();
@@ -649,7 +703,7 @@ impl MovePicker {
             };
 
             for layer in 0..cont_len {
-                hist += unsafe { *cont_slices[layer].get_unchecked(piece as usize).get_unchecked(to as usize) } as i32;
+                hist += unsafe { *cont_slices[layer].get_unchecked(pt as usize).get_unchecked(to as usize) } as i32;
             }
 
             let mut score = hist;
@@ -675,7 +729,94 @@ impl MovePicker {
             }
 
             self.scores[i].write(score);
-            self.hists[i].write(hist);
+            self.hists[i].write((hist << 1) | (gives_check as i32));
+        }
+    }
+
+    fn score_quiet_checks_only(
+        &mut self,
+        board: &Board,
+        history: &crate::search::MainHistory,
+        pawn_history: &[[[i16; 64]; 12]; 512],
+        conthist: &crate::search::ContHist,
+        ply: u8,
+        played_pieces: &[Piece; crate::search::MAX_PLY],
+        played_moves: &[Move; crate::search::MAX_PLY],
+    ) {
+        let start = self.bad_noisy_count;
+        if self.moves.count == start {
+            return;
+        }
+
+        let check_squares = *self.check_squares.get_or_insert_with(|| board.check_squares());
+        let mut write = start;
+        for read in start..self.moves.count {
+            let m = self.moves.get(read);
+            if m == self.tt_move || m == self.killers[0] || m == self.killers[1] || m == self.counter_move {
+                continue;
+            }
+            let gives_check = if m.move_type() == MoveType::Castling {
+                board.gives_direct_check(m)
+            } else {
+                let pt = board.piece_on[m.from()].piece_type();
+                pt != PieceType::None && check_squares[pt as usize].contains(m.to())
+            };
+            if !gives_check {
+                continue;
+            }
+            if write != read {
+                self.moves.set(write, m);
+            }
+            write += 1;
+        }
+        self.moves.count = write;
+        if write == start {
+            return;
+        }
+
+        let us = board.side_to_move;
+        let pawn_threats = self.pawn_threats(board);
+        let p_idx = (board.pawn_hash as usize) & 511;
+        let offsets = [1usize, 2, 4, 6];
+        let ply_idx = ply as usize;
+        let mut cont_slices: [&[[i16; 64]; 6]; 4] = [&conthist[0][0][0]; 4];
+        let mut cont_len = 0usize;
+        for (layer, &offset) in offsets.iter().enumerate() {
+            if ply_idx >= offset {
+                let prev_idx = ply_idx - offset;
+                let prev_piece = played_pieces[prev_idx];
+                let prev_move = played_moves[prev_idx];
+                if prev_piece != Piece::None && prev_move != Move::NULL {
+                    cont_slices[cont_len] = &conthist[layer][prev_piece.piece_type() as usize][prev_move.to() as usize];
+                    cont_len += 1;
+                }
+            }
+        }
+
+        for i in start..self.moves.count {
+            let m = self.moves.get(i);
+            let from = m.from();
+            let to = m.to();
+            let piece = board.piece_on[from];
+            let pt = piece.piece_type();
+            let from_threat = pawn_threats.contains(from) as usize;
+            let to_threat = pawn_threats.contains(to) as usize;
+
+            let mut hist = unsafe {
+                *history
+                    .get_unchecked(us as usize)
+                    .get_unchecked(from_threat)
+                    .get_unchecked(to_threat)
+                    .get_unchecked(from as usize)
+                    .get_unchecked(to as usize) as i32
+                    + *pawn_history.get_unchecked(p_idx).get_unchecked(piece as usize).get_unchecked(to as usize) as i32
+            };
+            for layer in 0..cont_len {
+                hist += unsafe { *cont_slices[layer].get_unchecked(pt as usize).get_unchecked(to as usize) } as i32;
+            }
+
+            self.scores[i].write(hist + 2000);
+            self.hists[i].write((hist << 1) | 1);
         }
     }
 

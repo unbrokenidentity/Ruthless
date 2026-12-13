@@ -7,9 +7,12 @@ use std::sync::OnceLock;
 pub struct SliderEntry {
     pub attacks: *const Bitboard,
     pub mask: u64,
-    pub shift: u8,
+}
+
+#[derive(Copy, Clone)]
+pub struct MagicEntry {
     pub magic: u64,
-    pub use_pext: bool,
+    pub shift: u8,
 }
 
 // SAFETY: SliderEntry contains raw pointers to static data in Vec<Bitboard> that are never modified after initialization.
@@ -29,6 +32,8 @@ pub struct Magic {
 pub struct SliderTables {
     pub bishop_entries: [SliderEntry; SQUARE_NB],
     pub rook_entries: [SliderEntry; SQUARE_NB],
+    pub bishop_magics: [MagicEntry; SQUARE_NB],
+    pub rook_magics: [MagicEntry; SQUARE_NB],
     pub slider_magic: Vec<Bitboard>,
     pub slider_pext: Vec<Bitboard>,
     // decided once at init to skip atomic load
@@ -40,6 +45,7 @@ pub const PAWN_ATTACKS: [[Bitboard; SQUARE_NB]; 2] = init_pawn_attacks();
 pub const KNIGHT_ATTACKS: [Bitboard; SQUARE_NB] = init_knight_attacks();
 pub const KING_ATTACKS: [Bitboard; SQUARE_NB] = init_king_attacks();
 pub const BETWEEN: [[Bitboard; SQUARE_NB]; SQUARE_NB] = init_between();
+pub const LINE: [[Bitboard; SQUARE_NB]; SQUARE_NB] = init_line();
 
 const fn init_pawn_attacks() -> [[Bitboard; SQUARE_NB]; 2] {
     let mut table = [[Bitboard::EMPTY; SQUARE_NB]; 2];
@@ -136,6 +142,46 @@ const fn init_between() -> [[Bitboard; SQUARE_NB]; SQUARE_NB] {
     table
 }
 
+const fn init_line() -> [[Bitboard; SQUARE_NB]; SQUARE_NB] {
+    let mut table = [[Bitboard::EMPTY; SQUARE_NB]; SQUARE_NB];
+    let mut sq1 = 0;
+    while sq1 < 64 {
+        let f1 = (sq1 % 8) as i8;
+        let r1 = (sq1 / 8) as i8;
+        let mut sq2 = 0;
+        while sq2 < 64 {
+            if sq1 != sq2 {
+                let f2 = (sq2 % 8) as i8;
+                let r2 = (sq2 / 8) as i8;
+                let df = (f2 - f1).signum();
+                let dr = (r2 - r1).signum();
+
+                if f1 == f2 || r1 == r2 || (f1 - f2).abs() == (r1 - r2).abs() {
+                    let mut bb = 0u64;
+                    let mut cf = f1;
+                    let mut cr = r1;
+                    while cf >= 0 && cf < 8 && cr >= 0 && cr < 8 {
+                        bb |= 1u64 << (cr * 8 + cf);
+                        cf += df;
+                        cr += dr;
+                    }
+                    cf = f1 - df;
+                    cr = r1 - dr;
+                    while cf >= 0 && cf < 8 && cr >= 0 && cr < 8 {
+                        bb |= 1u64 << (cr * 8 + cf);
+                        cf -= df;
+                        cr -= dr;
+                    }
+                    table[sq1][sq2] = Bitboard(bb);
+                }
+            }
+            sq2 += 1;
+        }
+        sq1 += 1;
+    }
+    table
+}
+
 // still behind OnceLock because the tables need runtime allocation for slider magics
 static SLIDER_TABLES_PTR: AtomicPtr<SliderTables> = AtomicPtr::new(std::ptr::null_mut());
 static SLIDER_TABLES_INIT: OnceLock<SliderTables> = OnceLock::new();
@@ -184,7 +230,8 @@ pub fn rook_attacks(sq: Square, occ: Bitboard) -> Bitboard {
 
 #[inline(always)]
 pub fn queen_attacks(sq: Square, occ: Bitboard) -> Bitboard {
-    bishop_attacks(sq, occ) | rook_attacks(sq, occ)
+    let tables = slider_tables();
+    tables.bishop_attacks(sq, occ) | tables.rook_attacks(sq, occ)
 }
 
 #[inline(always)]
@@ -214,22 +261,27 @@ impl SliderTables {
                 } else {
                     unsafe { slider_magic.as_ptr().add(m.magic_offset) }
                 };
-                SliderEntry {
-                    attacks,
-                    mask: m.mask,
-                    shift: m.shift,
-                    magic: m.magic,
-                    use_pext,
-                }
+                SliderEntry { attacks, mask: m.mask }
+            })
+        };
+
+        let make_magic_entries = |magics: &[Magic; SQUARE_NB]| -> [MagicEntry; SQUARE_NB] {
+            std::array::from_fn(|sq| MagicEntry {
+                magic: magics[sq].magic,
+                shift: magics[sq].shift,
             })
         };
 
         let bishop_entries = make_entries(&bishop_magics);
         let rook_entries = make_entries(&rook_magics);
+        let bishop_magics = make_magic_entries(&bishop_magics);
+        let rook_magics = make_magic_entries(&rook_magics);
 
         Self {
             bishop_entries,
             rook_entries,
+            bishop_magics,
+            rook_magics,
             slider_magic,
             slider_pext,
             use_pext,
@@ -240,20 +292,22 @@ impl SliderTables {
     pub fn bishop_attacks(&self, sq: Square, occ: Bitboard) -> Bitboard {
         let entry = &self.bishop_entries[sq as usize];
         #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-        if entry.use_pext {
+        if self.use_pext {
             return unsafe { *entry.attacks.add(crate::setwise::pext_index(occ.0, entry.mask)) };
         }
-        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, entry.shift, entry.magic)) }
+        let m = &self.bishop_magics[sq as usize];
+        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, m.shift, m.magic)) }
     }
 
     #[inline(always)]
     pub fn rook_attacks(&self, sq: Square, occ: Bitboard) -> Bitboard {
         let entry = &self.rook_entries[sq as usize];
         #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-        if entry.use_pext {
+        if self.use_pext {
             return unsafe { *entry.attacks.add(crate::setwise::pext_index(occ.0, entry.mask)) };
         }
-        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, entry.shift, entry.magic)) }
+        let m = &self.rook_magics[sq as usize];
+        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, m.shift, m.magic)) }
     }
 fn init_slider(is_bishop: bool, magic_table: &mut Vec<Bitboard>, pext_table: &mut Vec<Bitboard>, prng: &mut Prng) -> [Magic; SQUARE_NB] {
         let mut magics = [const {
@@ -428,6 +482,5 @@ pub fn aligned(sq1: Square, sq2: Square, sq3: Square) -> bool {
     if !sq1.is_valid() || !sq2.is_valid() || !sq3.is_valid() {
         return false;
     }
-    let line = BETWEEN[sq1 as usize][sq3 as usize];
-    line.contains(sq2) || sq2 == sq3
+    sq1 == sq3 || LINE[sq1 as usize][sq3 as usize].contains(sq2)
 }

@@ -7,6 +7,7 @@ mod movegen;
 mod movepick;
 mod nnue;
 mod numa;
+mod pawn_pairs;
 mod search;
 mod see;
 mod setwise;

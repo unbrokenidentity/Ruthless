@@ -1,4 +1,4 @@
-use crate::attacks::{king_attacks, pawn_attacks};
+use crate::attacks::{king_attacks, pawn_attacks, slider_tables};
 use crate::bitboard::Bitboard;
 use crate::board::Board;
 use crate::setwise::{extract_moves, generate_bishop_moves, generate_knight_moves, generate_queen_moves, generate_rook_moves};
@@ -22,36 +22,67 @@ pub fn generate_legal_moves(board: &Board) -> MoveList {
 }
 
 pub fn generate_noisy_pseudo(board: &Board, list: &mut MoveList) {
+    generate_noisy_pseudo_impl::<false>(board, i32::MIN, list);
+}
+
+pub fn generate_qsearch_noisy_pseudo(board: &Board, delta_threshold: i32, list: &mut MoveList) {
+    generate_noisy_pseudo_impl::<true>(board, delta_threshold, list);
+}
+
+fn generate_noisy_pseudo_impl<const QSEARCH: bool>(board: &Board, delta_threshold: i32, list: &mut MoveList) {
     let us = board.side_to_move;
     let them = !us;
     let their_occ = board.occupied_co[them];
+    let capture_targets = if QSEARCH && delta_threshold > 100 {
+        let mut t = their_occ;
+        t &= !board.pieces[Piece::new(them, PieceType::Pawn)];
+        if delta_threshold > 320 {
+            t &= !board.pieces[Piece::new(them, PieceType::Knight)];
+        }
+        if delta_threshold > 330 {
+            t &= !board.pieces[Piece::new(them, PieceType::Bishop)];
+        }
+        if delta_threshold > 500 {
+            t &= !board.pieces[Piece::new(them, PieceType::Rook)];
+        }
+        if delta_threshold > 900 {
+            t &= !board.pieces[Piece::new(them, PieceType::Queen)];
+        }
+        t
+    } else {
+        their_occ
+    };
     let all_occ = board.occupied;
     let empty = !board.occupied;
+    let tables = crate::attacks::slider_tables();
 
-    generate_pawn_captures_pseudo(board, us, their_occ, list);
-    generate_pawn_promotions_pseudo(board, us, empty, list);
+    generate_pawn_captures_pseudo::<QSEARCH>(board, us, their_occ, capture_targets, delta_threshold, list);
+    generate_pawn_promotions_pseudo::<QSEARCH>(board, us, empty, list);
 
-    generate_knight_moves(board, us, their_occ, list);
-    generate_bishop_moves(board, us, their_occ, all_occ, list);
-    generate_rook_moves(board, us, their_occ, all_occ, list);
-    generate_queen_moves(board, us, their_occ, all_occ, list);
+    if !capture_targets.is_empty() {
+        generate_knight_moves(board, us, capture_targets, list);
+        generate_bishop_moves(board, us, capture_targets, all_occ, tables, list);
+        generate_rook_moves(board, us, capture_targets, all_occ, tables, list);
+        generate_queen_moves(board, us, capture_targets, all_occ, tables, list);
 
-    let king_sq = board.king_square(us);
-    let king_moves = king_attacks(king_sq) & their_occ;
-    extract_moves(king_sq, king_moves, list, PieceType::None, MoveType::Normal);
+        let king_sq = board.king_square(us);
+        let king_moves = king_attacks(king_sq) & capture_targets;
+        extract_moves(king_sq, king_moves, list, PieceType::None, MoveType::Normal);
+    }
 }
 
 pub fn generate_quiet_pseudo(board: &Board, list: &mut MoveList) {
     let us = board.side_to_move;
     let empty = !board.occupied;
     let all_occ = board.occupied;
+    let tables = slider_tables();
 
     generate_pawn_pushes_pseudo(board, us, empty, list);
 
     generate_knight_moves(board, us, empty, list);
-    generate_bishop_moves(board, us, empty, all_occ, list);
-    generate_rook_moves(board, us, empty, all_occ, list);
-    generate_queen_moves(board, us, empty, all_occ, list);
+    generate_bishop_moves(board, us, empty, all_occ, tables, list);
+    generate_rook_moves(board, us, empty, all_occ, tables, list);
+    generate_queen_moves(board, us, empty, all_occ, tables, list);
 
     let king_sq = board.king_square(us);
     let king_moves = king_attacks(king_sq) & empty;
@@ -67,10 +98,17 @@ const RANK_8: u64 = 0xFF00000000000000;
 const RANK_2: u64 = 0x000000000000FF00;
 const RANK_7: u64 = 0x00FF000000000000;
 
-fn generate_pawn_captures_pseudo(board: &Board, us: Color, their_occ: Bitboard, list: &mut MoveList) {
+fn generate_pawn_captures_pseudo<const QSEARCH: bool>(
+    board: &Board,
+    us: Color,
+    their_occ: Bitboard,
+    capture_targets: Bitboard,
+    delta_threshold: i32,
+    list: &mut MoveList,
+) {
     let pawns = board.pieces[Piece::new(us, PieceType::Pawn)].0;
 
-    if board.ep_square.is_valid() {
+    if (!QSEARCH || delta_threshold <= 100) && board.ep_square.is_valid() {
         let ep = board.ep_square;
         let mut ep_pawns = Bitboard(pawn_attacks(!us, ep).0 & pawns);
         while !ep_pawns.is_empty() {
@@ -85,21 +123,25 @@ fn generate_pawn_captures_pseudo(board: &Board, us: Color, their_occ: Bitboard, 
         Color::White => {
             for shift in [7u8, 9u8] {
                 let file_mask = if shift == 7 { !FILE_A } else { !FILE_H };
-                let captures = Bitboard(((pawns & file_mask) << shift) & their_occ.0);
+                let captures = ((pawns & file_mask) << shift) & their_occ.0;
                 // promo targets are the highest ranks, so they come last in
                 // ascending square order
-                let mut normal = Bitboard(captures.0 & !RANK_8);
+                let mut normal = Bitboard(captures & !RANK_8 & capture_targets.0);
                 while !normal.is_empty() {
                     let to = normal.pop_lsb();
                     let from = Square::new(to as u8 - shift);
                     list.push(Move::new(from, to, PieceType::None, MoveType::Normal));
                 }
-                let mut promo = Bitboard(captures.0 & RANK_8);
+                let mut promo = Bitboard(captures & RANK_8);
                 while !promo.is_empty() {
                     let to = promo.pop_lsb();
                     let from = Square::new(to as u8 - shift);
-                    for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
-                        list.push(Move::new(from, to, pt, MoveType::Promotion));
+                    if QSEARCH {
+                        list.push(Move::new(from, to, PieceType::Queen, MoveType::Promotion));
+                    } else {
+                        for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
+                            list.push(Move::new(from, to, pt, MoveType::Promotion));
+                        }
                     }
                 }
             }
@@ -107,18 +149,22 @@ fn generate_pawn_captures_pseudo(board: &Board, us: Color, their_occ: Bitboard, 
         Color::Black => {
             for shift in [7u8, 9u8] {
                 let file_mask = if shift == 7 { !FILE_H } else { !FILE_A };
-                let captures = Bitboard(((pawns & file_mask) >> shift) & their_occ.0);
+                let captures = ((pawns & file_mask) >> shift) & their_occ.0;
                 // promo targets are the lowest ranks, so they come first in
                 // ascending square order
-                let mut promo = Bitboard(captures.0 & RANK_1);
+                let mut promo = Bitboard(captures & RANK_1);
                 while !promo.is_empty() {
                     let to = promo.pop_lsb();
                     let from = Square::new(to as u8 + shift);
-                    for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
-                        list.push(Move::new(from, to, pt, MoveType::Promotion));
+                    if QSEARCH {
+                        list.push(Move::new(from, to, PieceType::Queen, MoveType::Promotion));
+                    } else {
+                        for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
+                            list.push(Move::new(from, to, pt, MoveType::Promotion));
+                        }
                     }
                 }
-                let mut normal = Bitboard(captures.0 & !RANK_1);
+                let mut normal = Bitboard(captures & !RANK_1 & capture_targets.0);
                 while !normal.is_empty() {
                     let to = normal.pop_lsb();
                     let from = Square::new(to as u8 + shift);
@@ -171,28 +217,34 @@ fn generate_pawn_pushes_pseudo(board: &Board, us: Color, empty: Bitboard, list: 
     }
 }
 
-fn generate_pawn_promotions_pseudo(board: &Board, us: Color, empty: Bitboard, list: &mut MoveList) {
+fn generate_pawn_promotions_pseudo<const QSEARCH: bool>(board: &Board, us: Color, empty: Bitboard, list: &mut MoveList) {
     let pawns = board.pieces[Piece::new(us, PieceType::Pawn)].0;
     match us {
         Color::White => {
-            let single = Bitboard((pawns << 8) & empty.0 & RANK_8);
-            let mut bb = single;
+            let mut bb = Bitboard((pawns << 8) & empty.0 & RANK_8);
             while !bb.is_empty() {
                 let to = bb.pop_lsb();
                 let from = Square::new(to as u8 - 8);
-                for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
-                    list.push(Move::new(from, to, pt, MoveType::Promotion));
+                if QSEARCH {
+                    list.push(Move::new(from, to, PieceType::Queen, MoveType::Promotion));
+                } else {
+                    for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
+                        list.push(Move::new(from, to, pt, MoveType::Promotion));
+                    }
                 }
             }
         }
         Color::Black => {
-            let single = Bitboard((pawns >> 8) & empty.0 & RANK_1);
-            let mut bb = single;
+            let mut bb = Bitboard((pawns >> 8) & empty.0 & RANK_1);
             while !bb.is_empty() {
                 let to = bb.pop_lsb();
                 let from = Square::new(to as u8 + 8);
-                for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
-                    list.push(Move::new(from, to, pt, MoveType::Promotion));
+                if QSEARCH {
+                    list.push(Move::new(from, to, PieceType::Queen, MoveType::Promotion));
+                } else {
+                    for pt in [PieceType::Queen, PieceType::Knight, PieceType::Rook, PieceType::Bishop] {
+                        list.push(Move::new(from, to, pt, MoveType::Promotion));
+                    }
                 }
             }
         }

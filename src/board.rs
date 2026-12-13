@@ -19,6 +19,8 @@ const CASTLING_RIGHTS_MASK: [u8; SQUARE_NB] = {
     table
 };
 
+const NON_PAWN_VALUES: [i32; 13] = [0, 320, 330, 500, 900, 0, 0, 320, 330, 500, 900, 0, 0];
+
 #[derive(Copy, Clone)]
 pub struct UndoState {
     pub castling_rights: u8,
@@ -26,33 +28,30 @@ pub struct UndoState {
     pub halfmove_clock: u8,
     pub captured: Piece,
     pub hash: u64,
+    pub tt_hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub non_pawn_material: i32,
 }
 
 // stack size for per-ply frames. MAX_PLY + 4 for safety margin
 const FRAME_STACK_SIZE: usize = MAX_PLY + 4;
 
 // above this many pending incremental steps a full threat refresh is cheaper
-const THREAT_INCREMENTAL_LIMIT: usize = 8;
+const THREAT_INCREMENTAL_LIMIT: usize = 5;
 
-// per-ply accumulator state for lazy evaluation
-#[repr(C, align(64))]
-#[derive(Clone)]
-struct AccumulatorFrame {
-    pub accumulator: Accumulator,
+// per-ply accumulator metadata (compact, copied on clone)
+#[derive(Copy, Clone)]
+struct AccMeta {
     pub delta: FeatureDelta,
     pub dirty: [bool; 2],
     pub refresh: [bool; 2],
-    // cached king bucket and mirror for both perspectives
     pub bases: FeatureBases,
 }
-// per-ply threat state: accumulators, lists, and mirror state for one ply
-#[repr(C, align(64))]
-#[derive(Clone)]
-struct ThreatFrame {
-    pub threat: ThreatAccumulator,
-    // index of the frame holding the actual threat data, per perspective
+
+// per-ply threat metadata (compact, copied on clone)
+#[derive(Copy, Clone)]
+struct ThreatMeta {
     pub threat_base: [usize; 2],
     pub threat_king_mirrored: [bool; 2],
     pub dirty: bool,
@@ -84,22 +83,26 @@ pub struct Board {
     pub tt_hash: u64,
     pub pawn_hash: u64,
     pub non_pawn_hash: [u64; 2],
+    pub non_pawn_material: i32,
     pub history: [u64; 1024],
     pub hist_len: usize,
     pub root_ply: usize,
-    acc_frames: HugeBox<[AccumulatorFrame; FRAME_STACK_SIZE]>,
-    threat_frames: HugeBox<[ThreatFrame; FRAME_STACK_SIZE]>,
+    acc_meta: [AccMeta; FRAME_STACK_SIZE],
+    threat_meta: [ThreatMeta; FRAME_STACK_SIZE],
+    acc_vals: HugeBox<[Accumulator; FRAME_STACK_SIZE]>,
+    threat_vals: HugeBox<[ThreatAccumulator; FRAME_STACK_SIZE]>,
     finny: HugeBox<crate::nnue::FinnyTable>,
     acc_depth: usize,
+    has_phase_buckets: bool,
 }
 impl Clone for Board {
     fn clone(&self) -> Self {
-        let mut new_frames: HugeBox<[AccumulatorFrame; FRAME_STACK_SIZE]> = HugeBox::zeroed();
-        let mut new_threat_frames: HugeBox<[ThreatFrame; FRAME_STACK_SIZE]> = HugeBox::zeroed();
+        let mut new_acc_vals: HugeBox<[Accumulator; FRAME_STACK_SIZE]> = HugeBox::zeroed();
+        let mut new_threat_vals: HugeBox<[ThreatAccumulator; FRAME_STACK_SIZE]> = HugeBox::zeroed();
         let mut new_finny: HugeBox<crate::nnue::FinnyTable> = HugeBox::zeroed();
         for i in 0..=self.acc_depth {
-            new_frames[i] = self.acc_frames[i].clone();
-            new_threat_frames[i] = self.threat_frames[i].clone();
+            new_acc_vals[i] = self.acc_vals[i];
+            new_threat_vals[i] = self.threat_vals[i];
         }
         new_finny.clone_from(&self.finny);
         Self {
@@ -116,13 +119,17 @@ impl Clone for Board {
             tt_hash: self.tt_hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            non_pawn_material: self.non_pawn_material,
             history: self.history,
             hist_len: self.hist_len,
             root_ply: self.root_ply,
-            acc_frames: new_frames,
-            threat_frames: new_threat_frames,
+            acc_meta: self.acc_meta,
+            threat_meta: self.threat_meta,
+            acc_vals: new_acc_vals,
+            threat_vals: new_threat_vals,
             finny: new_finny,
             acc_depth: self.acc_depth,
+            has_phase_buckets: self.has_phase_buckets,
         }
     }
 }
@@ -148,49 +155,43 @@ impl Board {
             tt_hash: 0,
             pawn_hash: 0,
             non_pawn_hash: [0; 2],
+            non_pawn_material: 0,
             history: [0; 1024],
             hist_len: 0,
             root_ply: 0,
-            acc_frames: HugeBox::zeroed(),
-            threat_frames: HugeBox::zeroed(),
+            acc_meta: [AccMeta {
+                delta: FeatureDelta::new(),
+                dirty: [false, false],
+                refresh: [false, false],
+                bases: FeatureBases { base: [0, 0], mask: [0, 0] },
+            }; FRAME_STACK_SIZE],
+            threat_meta: [ThreatMeta {
+                threat_base: [0, 0],
+                threat_king_mirrored: [false, false],
+                dirty: false,
+                last_move: Move::NULL,
+                last_captured: Piece::None,
+            }; FRAME_STACK_SIZE],
+            acc_vals: HugeBox::zeroed(),
+            threat_vals: HugeBox::zeroed(),
             finny: HugeBox::zeroed(),
             acc_depth: 0,
+            has_phase_buckets: crate::nnue::network().has_phase_buckets,
         }
-    }
-
-    // returns the current threat frame for the current ply
-    #[inline(always)]
-    fn threat_frame(&mut self) -> &mut ThreatFrame {
-        &mut self.threat_frames[self.acc_depth]
-    }
-
-    // returns the current threat frame for the current ply (immutable)
-#[allow(dead_code)]
-    #[inline(always)]
-    fn threat_frame_immut(&self) -> &ThreatFrame {
-        &self.threat_frames[self.acc_depth]
-    }
-
-    // returns the current accumulator frame for the current ply
-    #[inline(always)]
-    fn acc_frame(&mut self) -> &mut AccumulatorFrame {
-        &mut self.acc_frames[self.acc_depth]
-    }
-
-    // returns the current accumulator frame for the current ply (immutable)
-    #[inline(always)]
-    fn acc_frame_immut(&self) -> &AccumulatorFrame {
-        &self.acc_frames[self.acc_depth]
     }
 
     // reset accumulator stack to root
     pub fn reset_accumulator_stack(&mut self) {
         self.acc_depth = 0;
-        self.acc_frames[0].dirty = [true, true];
-        self.acc_frames[0].refresh = [false, false];
-        self.acc_frames[0].bases =
-            FeatureBases::from_kings(self.king_square(Color::White), self.king_square(Color::Black));
-        self.threat_frames[0].dirty = true;
+        self.acc_meta[0].dirty = [true, true];
+        self.acc_meta[0].refresh = [false, false];
+        let phase = if self.has_phase_buckets {
+            crate::nnue::psq_phase(self.non_pawn_material)
+        } else {
+            0
+        };
+        self.acc_meta[0].bases = FeatureBases::from_kings(self.king_square(Color::White), self.king_square(Color::Black), phase);
+        self.threat_meta[0].dirty = true;
     }
 
     // returns the current accumulator for the current ply, computing it if dirty
@@ -198,13 +199,13 @@ impl Board {
 #[allow(dead_code)]
     pub fn accumulator(&mut self) -> &mut Accumulator {
         self.ensure_accumulator_ready();
-        &mut self.acc_frame().accumulator
+        &mut self.acc_vals[self.acc_depth]
     }
 
     // returns the current accumulator for the current ply (immutable)
     #[inline(always)]
     pub fn accumulator_immut(&self) -> &Accumulator {
-        &self.acc_frame_immut().accumulator
+        &self.acc_vals[self.acc_depth]
     }
 
     pub fn refresh_accumulator(&mut self) {
@@ -213,60 +214,78 @@ impl Board {
         let pieces = self.pieces;
         let d = self.acc_depth;
 
-        let bases = FeatureBases::from_kings(w_ksq, b_ksq);
+        let net = crate::nnue::network();
+        let phase = if net.has_phase_buckets {
+            crate::nnue::psq_phase(self.non_pawn_material)
+        } else {
+            0
+        };
+        let bases = FeatureBases::from_kings(w_ksq, b_ksq, phase);
 
         crate::nnue::refresh_side_with_finny(
             &mut self.finny[0][bases.bucket(0)][bases.mirrored(0) as usize],
             &pieces,
             &bases,
             0,
-            &mut self.acc_frames[d].accumulator.vals[0],
+            net,
+            &mut self.acc_vals[d].vals[0],
         );
         crate::nnue::refresh_side_with_finny(
             &mut self.finny[1][bases.bucket(1)][bases.mirrored(1) as usize],
             &pieces,
             &bases,
             1,
-            &mut self.acc_frames[d].accumulator.vals[1],
+            net,
+            &mut self.acc_vals[d].vals[1],
         );
 
-        let frame = self.acc_frame();
-        frame.dirty = [false, false];
-        frame.refresh = [false, false];
-        frame.bases = bases;
+        self.acc_meta[d].dirty = [false, false];
+        self.acc_meta[d].refresh = [false, false];
+        self.acc_meta[d].bases = bases;
 
-        let threat_frame = self.threat_frame();
-        threat_frame.threat = ThreatAccumulator::new();
-        threat_frame.threat_base = [d, d];
-        threat_frame.dirty = true;
-        threat_frame.threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
-        threat_frame.last_move = Move::NULL;
-        threat_frame.last_captured = Piece::None;
+        self.threat_vals[d] = ThreatAccumulator::new();
+        self.threat_meta[d].threat_base = [d, d];
+        self.threat_meta[d].dirty = true;
+        self.threat_meta[d].threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
+        self.threat_meta[d].last_move = Move::NULL;
+        self.threat_meta[d].last_captured = Piece::None;
         self.refresh_threats();
     }
 
     #[inline(always)]
     pub fn ensure_accumulator_ready(&mut self) {
         let d = self.acc_depth;
-        if !self.acc_frames[d].dirty[0] && !self.acc_frames[d].dirty[1] {
+        if !self.acc_meta[d].dirty[0] && !self.acc_meta[d].dirty[1] {
             return;
         }
+        self.ensure_accumulator_ready_slow();
+    }
 
+    #[inline(never)]
+    fn ensure_accumulator_ready_slow(&mut self) {
+        let d = self.acc_depth;
+        let mut net_cache: Option<&'static crate::nnue::Network> = None;
         for side in 0..2 {
-            if !self.acc_frames[d].dirty[side] {
+            if !self.acc_meta[d].dirty[side] {
                 continue;
             }
 
             let mut anc = d;
-            while anc > 0 && self.acc_frames[anc].dirty[side] && !self.acc_frames[anc].refresh[side] {
+            while anc > 0 && self.acc_meta[anc].dirty[side] && !self.acc_meta[anc].refresh[side] {
                 anc -= 1;
             }
 
-            if self.acc_frames[anc].dirty[side] {
+            if self.acc_meta[anc].dirty[side] {
                 // rebuild from the board's king squares; the cached bases may be
                 // stale after a stack reset
-                let bases = FeatureBases::from_kings(self.king_square(Color::White), self.king_square(Color::Black));
-                self.acc_frames[d].bases = bases;
+                let net = *net_cache.get_or_insert_with(crate::nnue::network);
+                let phase = if net.has_phase_buckets {
+                    crate::nnue::psq_phase(self.non_pawn_material)
+                } else {
+                    0
+                };
+                let bases = FeatureBases::from_kings(self.king_square(Color::White), self.king_square(Color::Black), phase);
+                self.acc_meta[d].bases = bases;
                 let bucket = bases.bucket(side);
                 let mirrored = bases.mirrored(side);
                 let pieces = self.pieces;
@@ -275,15 +294,23 @@ impl Board {
                     &pieces,
                     &bases,
                     side,
-                    &mut self.acc_frames[d].accumulator.vals[side],
+                    net,
+                    &mut self.acc_vals[d].vals[side],
                 );
-                self.acc_frames[d].dirty[side] = false;
+                self.acc_meta[d].dirty[side] = false;
             } else {
+                let net = *net_cache.get_or_insert_with(crate::nnue::network);
+                if anc < d {
+                    self.acc_meta[anc + 1].delta.prefetch_side(net, side);
+                }
                 for k in (anc + 1)..=d {
-                    let delta = self.acc_frames[k].delta;
-                    let (left, right) = self.acc_frames.split_at_mut(k);
-                    right[0].accumulator.apply_delta_from_side(&left[k - 1].accumulator, side, &delta);
-                    right[0].dirty[side] = false;
+                    let delta = self.acc_meta[k].delta;
+                    let (left, right) = self.acc_vals.split_at_mut(k);
+                    if k < d {
+                        self.acc_meta[k + 1].delta.prefetch_side(net, side);
+                    }
+                    right[0].apply_delta_from_side(&left[k - 1], side, &delta, net);
+                    self.acc_meta[k].dirty[side] = false;
                 }
             }
         }
@@ -297,13 +324,12 @@ impl Board {
             let b_ksq = self.king_square(Color::Black);
             let threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
             let d = self.acc_depth;
-            let frame = self.threat_frame();
-            frame.threat = ThreatAccumulator::new();
-            frame.threat_base = [d, d];
-            frame.dirty = false;
-            frame.threat_king_mirrored = threat_king_mirrored;
-            frame.last_move = Move::NULL;
-            frame.last_captured = Piece::None;
+            self.threat_vals[d] = ThreatAccumulator::new();
+            self.threat_meta[d].threat_base = [d, d];
+            self.threat_meta[d].dirty = false;
+            self.threat_meta[d].threat_king_mirrored = threat_king_mirrored;
+            self.threat_meta[d].last_move = Move::NULL;
+            self.threat_meta[d].last_captured = Piece::None;
             return;
         };
         let Some(weights) = ml.threat_weights.as_deref() else {
@@ -312,12 +338,11 @@ impl Board {
             let b_ksq = self.king_square(Color::Black);
             let threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
             let d = self.acc_depth;
-            let frame = self.threat_frame();
-            frame.threat_base = [d, d];
-            frame.dirty = false;
-            frame.threat_king_mirrored = threat_king_mirrored;
-            frame.last_move = Move::NULL;
-            frame.last_captured = Piece::None;
+            self.threat_meta[d].threat_base = [d, d];
+            self.threat_meta[d].dirty = false;
+            self.threat_meta[d].threat_king_mirrored = threat_king_mirrored;
+            self.threat_meta[d].last_move = Move::NULL;
+            self.threat_meta[d].last_captured = Piece::None;
             return;
         };
 
@@ -330,25 +355,27 @@ impl Board {
             mirrored[side] = ksq.file() >= 4;
         }
         crate::nnue::collect_threats_both_unsorted(self, [true, true], lists);
+        if weights.has_pawn_pairs {
+            crate::pawn_pairs::collect_pawn_pairs_both(self, [true, true], crate::nnue::TOTAL_THREATS, lists);
+        }
 
         let d = self.acc_depth;
-        let frame = self.threat_frame();
-        frame.threat_base = [d, d];
+        self.threat_meta[d].threat_base = [d, d];
 
         for side in 0..2 {
-            frame.threat.refresh_side(side, &lists[side], weights);
-            frame.threat_king_mirrored[side] = mirrored[side];
+            self.threat_vals[d].refresh_side(side, &lists[side], weights);
+            self.threat_meta[d].threat_king_mirrored[side] = mirrored[side];
         }
-        frame.dirty = false;
-        frame.last_move = Move::NULL;
-        frame.last_captured = Piece::None;
+        self.threat_meta[d].dirty = false;
+        self.threat_meta[d].last_move = Move::NULL;
+        self.threat_meta[d].last_captured = Piece::None;
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn update_threat_frame_step(&mut self, src_idx: usize, dst_idx: usize, m: Move, captured: Piece, weights: &crate::nnue::ThreatWeights) {
-        let src_base = self.threat_frames[src_idx].threat_base;
+        let src_base = self.threat_meta[src_idx].threat_base;
         let mirrored = [self.king_square(Color::White).file() >= 4, self.king_square(Color::Black).file() >= 4];
-        let prev_mirrored = self.threat_frames[src_idx].threat_king_mirrored;
+        let prev_mirrored = self.threat_meta[src_idx].threat_king_mirrored;
         let need_inc = [mirrored[0] == prev_mirrored[0], mirrored[1] == prev_mirrored[1]];
 
         let mut subs_buf = std::mem::MaybeUninit::<[crate::nnue::ThreatList; 2]>::uninit();
@@ -356,64 +383,128 @@ impl Board {
         let mut subs = crate::nnue::ThreatList::init_pair(&mut subs_buf);
         let mut adds = crate::nnue::ThreatList::init_pair(&mut adds_buf);
 
-        // For quiet normal moves (no capture, no promotion, no en passant, no castling),
-        // the piece types on the board don't change, so we can skip refresh_pieces.
-        let is_quiet_normal = captured == Piece::None && m.move_type() == MoveType::Normal;
-
         if need_inc[0] || need_inc[1] {
             let changed = self.move_changed_squares(m);
             let occ_after = self.occupied;
             let occ_before = self.occupancy_before(m, captured);
 
-            let mut scan = crate::nnue::SharedThreatScan::new(self);
+            let scan = crate::nnue::SharedThreatScan::new(self);
             crate::nnue::append_changed_square_threats_both(self, &scan, changed, need_inc, adds);
-            crate::nnue::collect_xray_threat_diffs_both(self, &scan, changed, occ_before, occ_after, need_inc, subs, adds);
-            self.toggle_pieces_backward(m, captured);
-            // Skip refresh_pieces for quiet normal moves - piece types unchanged
-            if !is_quiet_normal {
-                scan.refresh_pieces(self);
+            let slider_cache = crate::nnue::collect_xray_threat_diffs_both(self, &scan, changed, occ_before, occ_after, need_inc, subs, adds);
+
+            let mut before_entries = [(Square::None, Piece::None); 2];
+            let mut before_len = 0usize;
+            let from = m.from();
+            let to = m.to();
+            match m.move_type() {
+                MoveType::Normal => {
+                    let moved = self.piece_on[to];
+                    if moved.piece_type() != PieceType::King {
+                        before_entries[before_len] = (from, moved);
+                        before_len += 1;
+                    }
+                    if captured != Piece::None {
+                        before_entries[before_len] = (to, captured);
+                        before_len += 1;
+                    }
+                }
+                MoveType::Promotion => {
+                    let promo = self.piece_on[to];
+                    before_entries[before_len] = (from, Piece::new(promo.color(), PieceType::Pawn));
+                    before_len += 1;
+                    if captured != Piece::None {
+                        before_entries[before_len] = (to, captured);
+                        before_len += 1;
+                    }
+                }
+                MoveType::EnPassant => {
+                    let moved = self.piece_on[to];
+                    before_entries[before_len] = (from, moved);
+                    before_len += 1;
+                    let cap_sq = Square::from_coords(to.file(), from.rank());
+                    before_entries[before_len] = (cap_sq, Piece::new(!moved.color(), PieceType::Pawn));
+                    before_len += 1;
+                }
+                MoveType::Castling => {
+                    let (rook_from, rook_to) = castling_rook_squares(to);
+                    before_entries[before_len] = (rook_from, self.piece_on[rook_to]);
+                    before_len += 1;
+                }
             }
-            crate::nnue::append_changed_square_threats_both(self, &scan, changed, need_inc, subs);
-            self.toggle_pieces_forward(m, captured);
+
+            if before_len > 0 {
+                crate::nnue::append_before_changed_square_threats_both(
+                    self,
+                    &scan,
+                    changed,
+                    occ_before,
+                    &before_entries,
+                    before_len,
+                    &slider_cache,
+                    need_inc,
+                    subs,
+                );
+            }
+            if weights.has_pawn_pairs {
+                let moving_before = if m.move_type() == MoveType::Promotion {
+                    Piece::new(self.piece_on[m.to()].color(), PieceType::Pawn)
+                } else {
+                    self.piece_on[m.to()]
+                };
+                crate::pawn_pairs::append_move_pawn_pair_diffs(
+                    self,
+                    m,
+                    moving_before,
+                    captured,
+                    true,
+                    scan.masks,
+                    need_inc,
+                    crate::nnue::TOTAL_THREATS,
+                    subs,
+                    adds,
+                );
+            }
         }
 
-        // Each perspective is updated independently: a side with an empty delta
-        // simply inherits the source base instead of copying and rewriting 1 KB.
         for side in 0..2 {
             if need_inc[side] {
                 if subs[side].is_empty() && adds[side].is_empty() {
-                    self.threat_frames[dst_idx].threat_base[side] = src_base[side];
+                    self.threat_meta[dst_idx].threat_base[side] = src_base[side];
                 } else {
-                    let (left, right) = self.threat_frames.split_at_mut(dst_idx);
+                    let (left, right) = self.threat_vals.split_at_mut(dst_idx);
+                    if side == 0 && need_inc[1] && (!subs[1].is_empty() || !adds[1].is_empty()) {
+                        crate::nnue::prefetch_threat_delta(weights, subs[1].as_slice(), adds[1].as_slice());
+                    }
                     right[0]
-                        .threat
-                        .apply_lists_from(&left[src_base[side]].threat, side, weights, subs[side].as_slice(), adds[side].as_slice());
-                    right[0].threat_base[side] = dst_idx;
+                        .apply_lists_from(&left[src_base[side]], side, weights, subs[side].as_slice(), adds[side].as_slice());
+                    self.threat_meta[dst_idx].threat_base[side] = dst_idx;
                 }
             } else {
                 let mut full_buf = std::mem::MaybeUninit::<crate::nnue::ThreatList>::uninit();
                 let full = crate::nnue::ThreatList::init_one(&mut full_buf);
-                crate::nnue::collect_threats(self, Color::from_index(side), full);
-                let frame = &mut self.threat_frames[dst_idx];
-                frame.threat.refresh_side(side, full, weights);
-                frame.threat_base[side] = dst_idx;
+                crate::nnue::collect_threats_unsorted(self, Color::from_index(side), full);
+                if weights.has_pawn_pairs {
+                    crate::pawn_pairs::collect_pawn_pairs_side(self, Color::from_index(side), crate::nnue::TOTAL_THREATS, full);
+                }
+                self.threat_vals[dst_idx].refresh_side(side, full, weights);
+                self.threat_meta[dst_idx].threat_base[side] = dst_idx;
             }
-            self.threat_frames[dst_idx].threat_king_mirrored[side] = mirrored[side];
+            self.threat_meta[dst_idx].threat_king_mirrored[side] = mirrored[side];
         }
-        self.threat_frames[dst_idx].dirty = false;
+        self.threat_meta[dst_idx].dirty = false;
     }
 
     // Version assuming board is at position BEFORE the move.
     // Collects subs (threats lost), toggles forward, collects adds+xrays (threats gained).
-    #[inline(always)]
+    #[inline(never)]
     fn update_threat_frame_step_pre(&mut self, src_idx: usize, dst_idx: usize, m: Move, captured: Piece, weights: &crate::nnue::ThreatWeights) {
-        let src_base = self.threat_frames[src_idx].threat_base;
+        let src_base = self.threat_meta[src_idx].threat_base;
         let moving_piece = self.piece_on[m.from()];
         let mut mirrored = [self.king_square(Color::White).file() >= 4, self.king_square(Color::Black).file() >= 4];
         if moving_piece.piece_type() == PieceType::King {
             mirrored[moving_piece.color() as usize] = m.to().file() >= 4;
         }
-        let prev_mirrored = self.threat_frames[src_idx].threat_king_mirrored;
+        let prev_mirrored = self.threat_meta[src_idx].threat_king_mirrored;
         let need_inc = [mirrored[0] == prev_mirrored[0], mirrored[1] == prev_mirrored[1]];
 
         let mut subs_buf = std::mem::MaybeUninit::<[crate::nnue::ThreatList; 2]>::uninit();
@@ -430,6 +521,21 @@ impl Board {
             let mut scan = crate::nnue::SharedThreatScan::new(self);
             crate::nnue::append_changed_square_threats_both(self, &scan, changed, need_inc, subs);
 
+            if weights.has_pawn_pairs {
+                crate::pawn_pairs::append_move_pawn_pair_diffs(
+                    self,
+                    m,
+                    moving_piece,
+                    captured,
+                    false,
+                    scan.masks,
+                    need_inc,
+                    crate::nnue::TOTAL_THREATS,
+                    subs,
+                    adds,
+                );
+            }
+
             self.toggle_pieces_forward(m, captured);
 
             if !is_quiet_normal {
@@ -438,7 +544,7 @@ impl Board {
 
             crate::nnue::append_changed_square_threats_both(self, &scan, changed, need_inc, adds);
             let occ_after = self.occupied;
-            crate::nnue::collect_xray_threat_diffs_both(self, &scan, changed, occ_before, occ_after, need_inc, subs, adds);
+            let _ = crate::nnue::collect_xray_threat_diffs_both(self, &scan, changed, occ_before, occ_after, need_inc, subs, adds);
         } else {
             self.toggle_pieces_forward(m, captured);
         }
@@ -446,90 +552,96 @@ impl Board {
         for side in 0..2 {
             if need_inc[side] {
                 if subs[side].is_empty() && adds[side].is_empty() {
-                    self.threat_frames[dst_idx].threat_base[side] = src_base[side];
+                    self.threat_meta[dst_idx].threat_base[side] = src_base[side];
                 } else {
-                    let (left, right) = self.threat_frames.split_at_mut(dst_idx);
+                    let (left, right) = self.threat_vals.split_at_mut(dst_idx);
+                    if side == 0 && need_inc[1] && (!subs[1].is_empty() || !adds[1].is_empty()) {
+                        crate::nnue::prefetch_threat_delta(weights, subs[1].as_slice(), adds[1].as_slice());
+                    }
                     right[0]
-                        .threat
-                        .apply_lists_from(&left[src_base[side]].threat, side, weights, subs[side].as_slice(), adds[side].as_slice());
-                    right[0].threat_base[side] = dst_idx;
+                        .apply_lists_from(&left[src_base[side]], side, weights, subs[side].as_slice(), adds[side].as_slice());
+                    self.threat_meta[dst_idx].threat_base[side] = dst_idx;
                 }
             } else {
                 let mut full_buf = std::mem::MaybeUninit::<crate::nnue::ThreatList>::uninit();
                 let full = crate::nnue::ThreatList::init_one(&mut full_buf);
-                crate::nnue::collect_threats(self, Color::from_index(side), full);
-                let frame = &mut self.threat_frames[dst_idx];
-                frame.threat.refresh_side(side, full, weights);
-                frame.threat_base[side] = dst_idx;
+                crate::nnue::collect_threats_unsorted(self, Color::from_index(side), full);
+                if weights.has_pawn_pairs {
+                    crate::pawn_pairs::collect_pawn_pairs_side(self, Color::from_index(side), crate::nnue::TOTAL_THREATS, full);
+                }
+                self.threat_vals[dst_idx].refresh_side(side, full, weights);
+                self.threat_meta[dst_idx].threat_base[side] = dst_idx;
             }
-            self.threat_frames[dst_idx].threat_king_mirrored[side] = mirrored[side];
+            self.threat_meta[dst_idx].threat_king_mirrored[side] = mirrored[side];
         }
-        self.threat_frames[dst_idx].dirty = false;
+        self.threat_meta[dst_idx].dirty = false;
     }
 
     #[inline(always)]
     pub fn ensure_threats_ready(&mut self) {
         let d = self.acc_depth;
-        if !self.threat_frames[d].dirty {
+        if !self.threat_meta[d].dirty {
             return;
         }
+        self.ensure_threats_ready_slow();
+    }
 
+    #[inline(never)]
+    fn ensure_threats_ready_slow(&mut self) {
+        let d = self.acc_depth;
         let Some(ml) = crate::nnue::network().multilayer.as_deref() else {
             let w_ksq = self.king_square(Color::White);
             let b_ksq = self.king_square(Color::Black);
-            let frame = &mut self.threat_frames[d];
-            frame.threat = ThreatAccumulator::new();
-            frame.threat_base = [d, d];
-            frame.dirty = false;
-            frame.threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
+            self.threat_vals[d] = ThreatAccumulator::new();
+            self.threat_meta[d].threat_base = [d, d];
+            self.threat_meta[d].dirty = false;
+            self.threat_meta[d].threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
             return;
         };
         let Some(weights) = ml.threat_weights.as_deref() else {
             let w_ksq = self.king_square(Color::White);
             let b_ksq = self.king_square(Color::Black);
-            let frame = &mut self.threat_frames[d];
-            frame.threat_base = [d, d];
-            frame.dirty = false;
-            frame.threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
+            self.threat_meta[d].threat_base = [d, d];
+            self.threat_meta[d].dirty = false;
+            self.threat_meta[d].threat_king_mirrored = [w_ksq.file() >= 4, b_ksq.file() >= 4];
             return;
         };
 
         let mut anc = d;
         let mut non_null_count = 0usize;
-        while anc > 0 && self.threat_frames[anc].dirty {
-            if self.threat_frames[anc].last_move != Move::NULL {
+        while anc > 0 && self.threat_meta[anc].dirty {
+            if self.threat_meta[anc].last_move != Move::NULL {
                 non_null_count += 1;
             }
             anc -= 1;
         }
 
-        if self.threat_frames[anc].dirty || non_null_count >= THREAT_INCREMENTAL_LIMIT {
+        if self.threat_meta[anc].dirty || non_null_count >= THREAT_INCREMENTAL_LIMIT {
             self.refresh_threats();
             return;
         }
 
         if non_null_count == 0 {
-            let prev_base = self.threat_frames[anc].threat_base;
-            let prev_mirrored = self.threat_frames[anc].threat_king_mirrored;
-            let frame = &mut self.threat_frames[d];
-            frame.threat_base = prev_base;
-            frame.threat_king_mirrored = prev_mirrored;
-            frame.dirty = false;
+            let prev_base = self.threat_meta[anc].threat_base;
+            let prev_mirrored = self.threat_meta[anc].threat_king_mirrored;
+            self.threat_meta[d].threat_base = prev_base;
+            self.threat_meta[d].threat_king_mirrored = prev_mirrored;
+            self.threat_meta[d].dirty = false;
             return;
         }
 
         if d == anc + 1 {
-            let m = self.threat_frames[d].last_move;
-            let cap = self.threat_frames[d].last_captured;
+            let m = self.threat_meta[d].last_move;
+            let cap = self.threat_meta[d].last_captured;
             self.update_threat_frame_step(anc, d, m, cap, weights);
             return;
         }
 
         // Roll back all moves from d down to anc+1
         for k in ((anc + 1)..=d).rev() {
-            let m = self.threat_frames[k].last_move;
+            let m = self.threat_meta[k].last_move;
             if m != Move::NULL {
-                let cap = self.threat_frames[k].last_captured;
+                let cap = self.threat_meta[k].last_captured;
                 self.toggle_pieces_backward(m, cap);
             }
         }
@@ -538,14 +650,13 @@ impl Board {
         // - We're at position BEFORE move k
         // - Call update_threat_frame_step_pre (collects subs, toggles forward, collects adds)
         for k in (anc + 1)..=d {
-            let m = self.threat_frames[k].last_move;
+            let m = self.threat_meta[k].last_move;
             if m == Move::NULL {
-                let (left, right) = self.threat_frames.split_at_mut(k);
-                right[0].threat_base = left[k - 1].threat_base;
-                right[0].threat_king_mirrored = left[k - 1].threat_king_mirrored;
-                right[0].dirty = false;
+                self.threat_meta[k].threat_base = self.threat_meta[k - 1].threat_base;
+                self.threat_meta[k].threat_king_mirrored = self.threat_meta[k - 1].threat_king_mirrored;
+                self.threat_meta[k].dirty = false;
             } else {
-                let cap = self.threat_frames[k].last_captured;
+                let cap = self.threat_meta[k].last_captured;
                 self.update_threat_frame_step_pre(k - 1, k, m, cap, weights);
             }
         }
@@ -555,8 +666,8 @@ impl Board {
     #[inline(always)]
     pub fn threat_side_immut(&self, side: usize) -> &[i16; crate::nnue::HIDDEN_SIZE] {
         let d = self.acc_depth;
-        let base = self.threat_frames[d].threat_base[side];
-        &self.threat_frames[base].threat.vals[side]
+        let base = self.threat_meta[d].threat_base[side];
+        &self.threat_vals[base].vals[side]
     }
 
     // squares changed by move
@@ -861,12 +972,14 @@ impl Board {
         self.occupied_co[piece.color()].set(sq);
         self.occupied.set(sq);
         self.piece_on[sq] = piece;
-        self.hash ^= piece_key(piece, sq);
+        let key = piece_key(piece, sq);
+        self.hash ^= key;
         if piece.piece_type() == PieceType::Pawn {
-            self.pawn_hash ^= piece_key(piece, sq);
-        } else {
-            self.non_pawn_hash[piece.color() as usize] ^= piece_key(piece, sq);
+            self.pawn_hash ^= key;
+        } else if piece.piece_type() != PieceType::None {
+            self.non_pawn_hash[piece.color() as usize] ^= key;
         }
+        self.non_pawn_material += NON_PAWN_VALUES[piece as usize];
     }
 
     #[inline(always)]
@@ -877,12 +990,14 @@ impl Board {
             self.occupied_co[piece.color()].clear(sq);
             self.occupied.clear(sq);
             self.piece_on[sq] = Piece::None;
-            self.hash ^= piece_key(piece, sq);
+            let key = piece_key(piece, sq);
+            self.hash ^= key;
             if piece.piece_type() == PieceType::Pawn {
-                self.pawn_hash ^= piece_key(piece, sq);
-            } else {
-                self.non_pawn_hash[piece.color() as usize] ^= piece_key(piece, sq);
+                self.pawn_hash ^= key;
+            } else if piece.piece_type() != PieceType::None {
+                self.non_pawn_hash[piece.color() as usize] ^= key;
             }
+            self.non_pawn_material -= NON_PAWN_VALUES[piece as usize];
         }
         piece
     }
@@ -1285,12 +1400,7 @@ impl Board {
 
     #[inline(always)]
     pub fn non_pawn_material(&self) -> i32 {
-        let knights = (self.pieces[Piece::WhiteKnight] | self.pieces[Piece::BlackKnight]).count() as i32;
-        let bishops = (self.pieces[Piece::WhiteBishop] | self.pieces[Piece::BlackBishop]).count() as i32;
-        let rooks = (self.pieces[Piece::WhiteRook] | self.pieces[Piece::BlackRook]).count() as i32;
-        let queens = (self.pieces[Piece::WhiteQueen] | self.pieces[Piece::BlackQueen]).count() as i32;
-
-        knights * 320 + bishops * 330 + rooks * 500 + queens * 900
+        self.non_pawn_material
     }
 
     pub fn draw_by_material(&self) -> bool {
@@ -1491,24 +1601,26 @@ impl Board {
             halfmove_clock: self.halfmove_clock,
             captured: Piece::None,
             hash: self.hash,
+            tt_hash: self.tt_hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            non_pawn_material: self.non_pawn_material,
         };
         self.history[self.hist_len] = self.hash;
         self.hist_len += 1;
 
         // write metadata to next ply frames (no clone needed)
         let next_d = self.acc_depth + 1;
-        let cur_bases = self.acc_frames[self.acc_depth].bases;
+        let cur_bases = self.acc_meta[self.acc_depth].bases;
         {
-            let af = &mut self.acc_frames[next_d];
+            let af = &mut self.acc_meta[next_d];
             af.delta = FeatureDelta::new();
             af.dirty = [true, true];
             af.refresh = [false, false];
             af.bases = cur_bases;
         }
         {
-            let tf = &mut self.threat_frames[next_d];
+            let tf = &mut self.threat_meta[next_d];
             tf.dirty = true;
             tf.threat_base = [next_d, next_d];
             tf.last_move = Move::NULL;
@@ -1538,7 +1650,7 @@ impl Board {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
-        self.refresh_tt_hash();
+        self.tt_hash = undo.tt_hash;
         self.non_pawn_hash = undo.non_pawn_hash;
     }
 
@@ -1557,20 +1669,38 @@ impl Board {
             halfmove_clock: self.halfmove_clock,
             captured: self.piece_on[to],
             hash: self.hash,
+            tt_hash: self.tt_hash,
             pawn_hash: self.pawn_hash,
             non_pawn_hash: self.non_pawn_hash,
+            non_pawn_material: self.non_pawn_material,
         };
 
         // write metadata to next ply frames (no clone needed)
         let next_d = self.acc_depth + 1;
-        let mut bases = self.acc_frames[self.acc_depth].bases;
+        let mut bases = self.acc_meta[self.acc_depth].bases;
+
+        let (old_phase, new_phase) = if self.has_phase_buckets {
+            let cap_val = NON_PAWN_VALUES[undo.captured as usize];
+            let promo_val = if move_type == MoveType::Promotion {
+                NON_PAWN_VALUES[Piece::new(us, m.promo_type()) as usize]
+            } else {
+                0
+            };
+            (
+                crate::nnue::psq_phase(self.non_pawn_material),
+                crate::nnue::psq_phase(self.non_pawn_material - cap_val + promo_val),
+            )
+        } else {
+            (0, 0)
+        };
+        let phase_changed = new_phase != old_phase;
+
         {
-            let af = &mut self.acc_frames[next_d];
+            let af = &mut self.acc_meta[next_d];
             af.dirty = [true, true];
-            af.refresh = [false, false];
         }
         {
-            let tf = &mut self.threat_frames[next_d];
+            let tf = &mut self.threat_meta[next_d];
             tf.dirty = true;
             tf.threat_base = [next_d, next_d];
             tf.last_move = m;
@@ -1590,20 +1720,23 @@ impl Board {
 
         self.remove_piece(from);
 
-        // refresh on castling or king bucket/mirror cross
-        let mut refresh_us = false;
-        if is_king_move {
+        let mut refresh = [phase_changed, phase_changed];
+        if phase_changed {
+            let w_ksq = if is_king_move && us == Color::White { to } else { self.king_square(Color::White) };
+            let b_ksq = if is_king_move && us == Color::Black { to } else { self.king_square(Color::Black) };
+            bases = FeatureBases::from_kings(w_ksq, b_ksq, new_phase);
+        } else if is_king_move {
             let old = bases;
-            bases.set_king(to, us as usize);
-            refresh_us = move_type == MoveType::Castling || bases != old;
+            bases.set_king(to, us as usize, new_phase);
+            refresh[us as usize] = move_type == MoveType::Castling || bases != old;
         }
 
         // update the accumulator frame with the new king bases and refresh flag
-        self.acc_frames[next_d].bases = bases;
-        self.acc_frames[next_d].refresh[us as usize] = refresh_us;
+        self.acc_meta[next_d].bases = bases;
+        self.acc_meta[next_d].refresh = refresh;
 
         // skip our side if doing full refresh
-        let skip = if refresh_us { Some(us) } else { None };
+        let skip = refresh;
         let mut delta = FeatureDelta::new();
 
         delta.sub(moving_piece, from, &bases, skip);
@@ -1656,7 +1789,7 @@ impl Board {
             }
         }
 
-        self.acc_frames[next_d].delta = delta;
+        self.acc_meta[next_d].delta = delta;
         self.acc_depth = next_d;
 
         let new_castling = self.castling_rights & CASTLING_RIGHTS_MASK[from as usize] & CASTLING_RIGHTS_MASK[to as usize];
@@ -1723,8 +1856,9 @@ impl Board {
         self.halfmove_clock = undo.halfmove_clock;
         self.hash = undo.hash;
         self.pawn_hash = undo.pawn_hash;
-        self.refresh_tt_hash();
+        self.tt_hash = undo.tt_hash;
         self.non_pawn_hash = undo.non_pawn_hash;
+        self.non_pawn_material = undo.non_pawn_material;
         // threat frame and accumulator frame are already restored by decrementing acc_depth
     }
 }

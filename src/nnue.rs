@@ -5,7 +5,9 @@ use crate::types::{Color, PIECE_NB, Piece, PieceType, Square};
 use std::mem::MaybeUninit;
 
 pub const HIDDEN_SIZE: usize = 512;
-pub const NUM_INPUT_BUCKETS: usize = 16;
+pub const NUM_KING_BUCKETS: usize = 16;
+pub const NUM_PHASE_BUCKETS: usize = 4;
+pub const NUM_INPUT_BUCKETS: usize = NUM_KING_BUCKETS * NUM_PHASE_BUCKETS;
 pub const NUM_OUTPUT_BUCKETS: usize = 8;
 pub const FEATURES_PER_BUCKET: usize = 768;
 pub const SCALE: i32 = 400;
@@ -40,7 +42,7 @@ const LEGACY_BUCKET_LAYOUT: [usize; 32] = [
 ];
 
 // map 16 buckets back to legacy 10 buckets
-const LEGACY_BUCKET_SOURCE: [usize; NUM_INPUT_BUCKETS] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9];
+const LEGACY_BUCKET_SOURCE: [usize; NUM_KING_BUCKETS] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9];
 
 pub const LEGACY_NUM_INPUT_BUCKETS: usize = 10;
 
@@ -61,6 +63,7 @@ pub struct Network {
     pub output_bias: [i16; NUM_OUTPUT_BUCKETS],
     // multilayer head when using multilayer net
     pub multilayer: Option<Box<MultilayerNet>>,
+    pub has_phase_buckets: bool,
 }
 
 static NETWORK_BYTES: &[u8] = include_bytes!("../resources/ruthless.bin");
@@ -166,6 +169,12 @@ fn init_network() -> &'static Network {
             Some(NetFormat::Multilayer) => {
                 load_multilayer_bytes(NETWORK_BYTES, net).expect("failed to load embedded multilayer network");
             }
+            Some(NetFormat::MultilayerPawnPairs) => {
+                load_multilayer_bytes_with_pairs(NETWORK_BYTES, net, true).expect("failed to load embedded multilayer pawn-pair network");
+            }
+            Some(NetFormat::MultilayerV2) => {
+                load_multilayer_v2_bytes(NETWORK_BYTES, net).expect("failed to load embedded multilayer v2 network");
+            }
             Some(NetFormat::Legacy) => {
                 load_legacy_network(NETWORK_BYTES, net);
             }
@@ -202,10 +211,26 @@ pub enum NetFormat {
     Legacy,
     // 16hm piece-square inputs plus threat inputs feeding the multilayer head
     Multilayer,
+    // multilayer net with pawn-pair threat features appended
+    MultilayerPawnPairs,
+    // phase-bucketed multilayer net with pawn pairs and L2_SIZE=32
+    MultilayerV2,
 }
 
-pub const MULTILAYER_NET_BYTES: usize = FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS * HIDDEN_SIZE * 2
+pub const MULTILAYER_NET_BYTES: usize = FEATURES_PER_BUCKET * NUM_KING_BUCKETS * HIDDEN_SIZE * 2
     + TOTAL_THREATS * HIDDEN_SIZE
+    + HIDDEN_SIZE * 2
+    + HIDDEN_SIZE * L1_SIZE * NUM_OUTPUT_BUCKETS
+    + NUM_OUTPUT_BUCKETS * L1_SIZE * 4
+    + L2_IN * NUM_OUTPUT_BUCKETS * 16 * 4
+    + NUM_OUTPUT_BUCKETS * 16 * 4
+    + 16 * NUM_OUTPUT_BUCKETS * 4
+    + NUM_OUTPUT_BUCKETS * 4;
+
+pub const MULTILAYER_PP_NET_BYTES: usize = MULTILAYER_NET_BYTES + crate::pawn_pairs::PAWN_PAIR_COUNT * HIDDEN_SIZE;
+
+pub const MULTILAYER_V2_NET_BYTES: usize = FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS * HIDDEN_SIZE * 2
+    + (TOTAL_THREATS + crate::pawn_pairs::PAWN_PAIR_COUNT) * HIDDEN_SIZE
     + HIDDEN_SIZE * 2
     + HIDDEN_SIZE * L1_SIZE * NUM_OUTPUT_BUCKETS
     + NUM_OUTPUT_BUCKETS * L1_SIZE * 4
@@ -216,7 +241,11 @@ pub const MULTILAYER_NET_BYTES: usize = FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS 
 
 // detect net layout by file size
 pub fn detect_format(len: usize) -> Option<NetFormat> {
-    if len == MULTILAYER_NET_BYTES {
+    if len == MULTILAYER_V2_NET_BYTES {
+        Some(NetFormat::MultilayerV2)
+    } else if len == MULTILAYER_PP_NET_BYTES {
+        Some(NetFormat::MultilayerPawnPairs)
+    } else if len == MULTILAYER_NET_BYTES {
         Some(NetFormat::Multilayer)
     } else if (LEGACY_NET_BYTES..MULTILAYER_NET_BYTES).contains(&len) {
         Some(NetFormat::Legacy)
@@ -254,30 +283,77 @@ impl<'a> NetBytes<'a> {
     }
 }
 
-// load multilayer net and transpose l1 weights
+struct MultilayerSpec {
+    input_buckets: usize,
+    has_phase_buckets: bool,
+    has_pawn_pairs: bool,
+    l2_size: usize,
+    expected_bytes: usize,
+}
+
 fn load_multilayer_bytes(bytes: &[u8], net: &mut Network) -> Result<(), String> {
-    if bytes.len() != MULTILAYER_NET_BYTES {
-        return Err(format!(
-            "expected {MULTILAYER_NET_BYTES} bytes for the 16hm multilayer layout, got {}",
-            bytes.len()
-        ));
+    load_multilayer_spec(
+        bytes,
+        net,
+        MultilayerSpec {
+            input_buckets: NUM_KING_BUCKETS,
+            has_phase_buckets: false,
+            has_pawn_pairs: false,
+            l2_size: 16,
+            expected_bytes: MULTILAYER_NET_BYTES,
+        },
+    )
+}
+
+fn load_multilayer_bytes_with_pairs(bytes: &[u8], net: &mut Network, has_pawn_pairs: bool) -> Result<(), String> {
+    load_multilayer_spec(
+        bytes,
+        net,
+        MultilayerSpec {
+            input_buckets: NUM_KING_BUCKETS,
+            has_phase_buckets: false,
+            has_pawn_pairs,
+            l2_size: 16,
+            expected_bytes: if has_pawn_pairs { MULTILAYER_PP_NET_BYTES } else { MULTILAYER_NET_BYTES },
+        },
+    )
+}
+
+fn load_multilayer_v2_bytes(bytes: &[u8], net: &mut Network) -> Result<(), String> {
+    load_multilayer_spec(
+        bytes,
+        net,
+        MultilayerSpec {
+            input_buckets: NUM_INPUT_BUCKETS,
+            has_phase_buckets: true,
+            has_pawn_pairs: true,
+            l2_size: L2_SIZE,
+            expected_bytes: MULTILAYER_V2_NET_BYTES,
+        },
+    )
+}
+
+fn load_multilayer_spec(bytes: &[u8], net: &mut Network, spec: MultilayerSpec) -> Result<(), String> {
+    if bytes.len() != spec.expected_bytes {
+        return Err(format!("expected {} bytes, got {}", spec.expected_bytes, bytes.len()));
     }
 
     let mut reader = NetBytes::new(bytes);
-
-    for feature in 0..FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS {
+    let psq_features = FEATURES_PER_BUCKET * spec.input_buckets;
+    for feature in 0..psq_features {
         reader.i16_row(&mut net.feature_weights[feature].vals)?;
     }
 
-    let raw = reader.take(TOTAL_THREATS * HIDDEN_SIZE)?;
-    // safe to cast bytes to i8
+    let threat_rows = TOTAL_THREATS + if spec.has_pawn_pairs { crate::pawn_pairs::PAWN_PAIR_COUNT } else { 0 };
+    let raw = reader.take(threat_rows * HIDDEN_SIZE)?;
     let signed = unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const i8, raw.len()) };
-    let mut rows = HugeBuffer::<i8>::zeroed(TOTAL_THREATS * HIDDEN_SIZE);
+    let mut rows = HugeBuffer::<i8>::zeroed(threat_rows * HIDDEN_SIZE);
     rows.copy_from_slice(signed);
 
     reader.i16_row(&mut net.feature_bias.vals)?;
 
     let mut head: Box<MultilayerHead> = Box::new(unsafe { std::mem::zeroed() });
+    head.l2_size = spec.l2_size;
 
     for input in 0..HIDDEN_SIZE {
         for bucket in 0..NUM_OUTPUT_BUCKETS {
@@ -295,7 +371,7 @@ fn load_multilayer_bytes(bytes: &[u8], net: &mut Network) -> Result<(), String> 
     }
     for input in 0..L2_IN {
         for bucket in 0..NUM_OUTPUT_BUCKETS {
-            for output in 0..L2_SIZE {
+            for output in 0..spec.l2_size {
                 let value = reader.i32()?;
                 if !(-128..=127).contains(&value) {
                     return Err(format!("l2 weight out of i8 range: {value}"));
@@ -304,12 +380,13 @@ fn load_multilayer_bytes(bytes: &[u8], net: &mut Network) -> Result<(), String> 
             }
         }
     }
+    rebuild_l2_transposed(&mut head);
     for bucket in 0..NUM_OUTPUT_BUCKETS {
-        for output in 0..L2_SIZE {
+        for output in 0..spec.l2_size {
             head.l2_bias[bucket][output] = reader.i32()?;
         }
     }
-    for input in 0..L2_SIZE {
+    for input in 0..spec.l2_size {
         for bucket in 0..NUM_OUTPUT_BUCKETS {
             head.l3_weights[bucket][input][0] = reader.i32()?;
         }
@@ -318,11 +395,15 @@ fn load_multilayer_bytes(bytes: &[u8], net: &mut Network) -> Result<(), String> 
         head.l3_bias[bucket][0] = reader.i32()?;
     }
 
-    debug_assert_eq!(reader.pos, MULTILAYER_NET_BYTES, "unread bytes in the network file");
+    debug_assert_eq!(reader.pos, spec.expected_bytes);
 
+    net.has_phase_buckets = spec.has_phase_buckets;
     net.multilayer = Some(Box::new(MultilayerNet {
         head: *head,
-        threat_weights: Some(Box::new(ThreatWeights { rows })),
+        threat_weights: Some(Box::new(ThreatWeights {
+            rows,
+            has_pawn_pairs: spec.has_pawn_pairs,
+        })),
     }));
     Ok(())
 }
@@ -367,6 +448,26 @@ fn load_external_network(net: &mut Network) -> bool {
                 false
             }
         },
+        Some(NetFormat::MultilayerPawnPairs) => match load_multilayer_bytes_with_pairs(&bytes, net, true) {
+            Ok(()) => {
+                eprintln!("info string loaded multilayer pawn-pair network {} ({} MiB)", path.display(), bytes.len() / (1024 * 1024));
+                true
+            }
+            Err(error) => {
+                eprintln!("info string rejected network {}: {error}", path.display());
+                false
+            }
+        },
+        Some(NetFormat::MultilayerV2) => match load_multilayer_v2_bytes(&bytes, net) {
+            Ok(()) => {
+                eprintln!("info string loaded multilayer v2 network {} ({} MiB)", path.display(), bytes.len() / (1024 * 1024));
+                true
+            }
+            Err(error) => {
+                eprintln!("info string rejected network {}: {error}", path.display());
+                false
+            }
+        },
         Some(NetFormat::Legacy) => {
             load_legacy_network(&bytes, net);
             true
@@ -402,8 +503,7 @@ impl Accumulator {
     }
 
     #[inline(always)]
-    pub fn apply_delta_from_side(&mut self, src: &Accumulator, side: usize, delta: &FeatureDelta) {
-        let net = network();
+    pub fn apply_delta_from_side(&mut self, src: &Accumulator, side: usize, delta: &FeatureDelta, net: &'static Network) {
         // the second perspective is applied right after this one, so warm its
         // weight rows while the first one is being computed
         #[cfg(target_arch = "x86_64")]
@@ -737,6 +837,20 @@ pub fn king_bucket_flip(ksq: Square, view: Color) -> (usize, u8) {
     let flip = if oriented_ksq.file() > 3 { 7 } else { 0 };
     (king_bucket(oriented_ksq), flip)
 }
+
+#[inline(always)]
+pub fn psq_phase(non_pawn_material: i32) -> usize {
+    ((non_pawn_material.max(0) as usize) / 1600).min(NUM_PHASE_BUCKETS - 1)
+}
+
+#[inline(always)]
+pub fn board_psq_phase(non_pawn_material: i32) -> usize {
+    if network().has_phase_buckets {
+        psq_phase(non_pawn_material)
+    } else {
+        0
+    }
+}
 // king-dependent feature bases, cached per accumulator frame.
 // feature index = base[view] + oriented_piece * 64 + (square ^ mask[view])
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -749,21 +863,22 @@ pub struct FeatureBases {
 
 impl FeatureBases {
     #[inline(always)]
-    pub fn from_kings(w_ksq: Square, b_ksq: Square) -> Self {
+    pub fn from_kings(w_ksq: Square, b_ksq: Square, phase: usize) -> Self {
         let (w_bucket, w_flip) = king_bucket_flip(w_ksq, Color::White);
         let (b_bucket, b_flip) = king_bucket_flip(b_ksq, Color::Black);
+        let phase_offset = phase * NUM_KING_BUCKETS;
         Self {
-            base: [w_bucket * 768, b_bucket * 768],
+            base: [(phase_offset + w_bucket) * 768, (phase_offset + b_bucket) * 768],
             mask: [w_flip, 56 ^ b_flip],
         }
     }
 
     // set one perspective from its king square
     #[inline(always)]
-    pub fn set_king(&mut self, ksq: Square, view: usize) {
+    pub fn set_king(&mut self, ksq: Square, view: usize, phase: usize) {
         let color = Color::from_index(view);
         let (bucket, flip) = king_bucket_flip(ksq, color);
-        self.base[view] = bucket * 768;
+        self.base[view] = (phase * NUM_KING_BUCKETS + bucket) * 768;
         self.mask[view] = if color == Color::White { flip } else { 56 ^ flip };
     }
 
@@ -826,6 +941,22 @@ unsafe fn prefetch_psq_chunk(net: &'static Network, index: u16, base: usize, lin
     }
 }
 
+// prefetch a sequential threat/feature row slot (subs first, then adds)
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_psq_seq(rows: *const i16, subs: &[u16], adds: &[u16], base: usize, seq_idx: usize, lines: usize) {
+    unsafe {
+        if seq_idx < subs.len() {
+            prefetch_lines(rows.add(subs[seq_idx] as usize * HIDDEN_SIZE + base) as *const i8, lines);
+        } else {
+            let add_idx = seq_idx - subs.len();
+            if add_idx < adds.len() {
+                prefetch_lines(rows.add(adds[add_idx] as usize * HIDDEN_SIZE + base) as *const i8, lines);
+            }
+        }
+    }
+}
+
 // 192 hidden lanes (12 YMM accumulators)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -836,6 +967,7 @@ unsafe fn apply_psq_chunk_12(
     adds: &[u16],
     subs: &[u16],
     base: usize,
+    next_base: usize,
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -856,9 +988,18 @@ unsafe fn apply_psq_chunk_12(
         // one prefetch per row, a few rows ahead (see apply_threat_chunk_12)
         const PREFETCH_AHEAD: usize = 4;
         let rows = net.feature_weights.as_ptr() as *const i16;
+        let next_lines = if next_base == 384 { 4 } else { 6 };
         for (n, &idx) in subs.iter().enumerate() {
-            if let Some(&ahead) = subs.get(n + PREFETCH_AHEAD) {
-                _mm_prefetch(rows.add(ahead as usize * HIDDEN_SIZE + base) as *const i8, _MM_HINT_T0);
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < subs.len() {
+                prefetch_lines(rows.add(subs[ahead] as usize * HIDDEN_SIZE + base) as *const i8, 6);
+            } else {
+                let rem = ahead - subs.len();
+                if rem < adds.len() {
+                    prefetch_lines(rows.add(adds[rem] as usize * HIDDEN_SIZE + base) as *const i8, 6);
+                } else {
+                    prefetch_psq_seq(rows, subs, adds, next_base, rem - adds.len(), next_lines);
+                }
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_sub_epi16(a0, _mm256_load_si256(r));
@@ -875,8 +1016,11 @@ unsafe fn apply_psq_chunk_12(
             a11 = _mm256_sub_epi16(a11, _mm256_load_si256(r.add(11)));
         }
         for (n, &idx) in adds.iter().enumerate() {
-            if let Some(&ahead) = adds.get(n + PREFETCH_AHEAD) {
-                _mm_prefetch(rows.add(ahead as usize * HIDDEN_SIZE + base) as *const i8, _MM_HINT_T0);
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < adds.len() {
+                prefetch_lines(rows.add(adds[ahead] as usize * HIDDEN_SIZE + base) as *const i8, 6);
+            } else {
+                prefetch_psq_seq(rows, subs, adds, next_base, ahead - adds.len(), next_lines);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_add_epi16(a0, _mm256_load_si256(r));
@@ -945,8 +1089,18 @@ unsafe fn apply_psq_chunk_8(
         let mut a6 = _mm256_load_si256(s.add(6));
         let mut a7 = _mm256_load_si256(s.add(7));
 
+        const PREFETCH_AHEAD: usize = 4;
         let rows = net.feature_weights.as_ptr() as *const i16;
-        for &idx in subs {
+        for (n, &idx) in subs.iter().enumerate() {
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < subs.len() {
+                prefetch_lines(rows.add(subs[ahead] as usize * HIDDEN_SIZE + base) as *const i8, 4);
+            } else {
+                let rem = ahead - subs.len();
+                if rem < adds.len() {
+                    prefetch_lines(rows.add(adds[rem] as usize * HIDDEN_SIZE + base) as *const i8, 4);
+                }
+            }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_sub_epi16(a0, _mm256_load_si256(r));
             a1 = _mm256_sub_epi16(a1, _mm256_load_si256(r.add(1)));
@@ -957,7 +1111,11 @@ unsafe fn apply_psq_chunk_8(
             a6 = _mm256_sub_epi16(a6, _mm256_load_si256(r.add(6)));
             a7 = _mm256_sub_epi16(a7, _mm256_load_si256(r.add(7)));
         }
-        for &idx in adds {
+        for (n, &idx) in adds.iter().enumerate() {
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < adds.len() {
+                prefetch_lines(rows.add(adds[ahead] as usize * HIDDEN_SIZE + base) as *const i8, 4);
+            }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_add_epi16(a0, _mm256_load_si256(r));
             a1 = _mm256_add_epi16(a1, _mm256_load_si256(r.add(1)));
@@ -994,21 +1152,14 @@ unsafe fn apply_psq_chunk_8(
 #[target_feature(enable = "avx2")]
 unsafe fn apply_psq_lists_avx2(vals: &mut [i16; HIDDEN_SIZE], dst: &mut [i16; HIDDEN_SIZE], net: &'static Network, adds: &[u16], subs: &[u16]) {
     unsafe {
-        // warm only the first chunk (128 bytes) of the first 1-2 rows
-        // hardware prefetcher will pull the rest
-        const WARM_ROWS: usize = 2;
-        let warm = WARM_ROWS.min(subs.len());
-        for &idx in &subs[..warm] {
-            prefetch_psq_chunk(net, idx, 0, 2);
-        }
-        let warm = WARM_ROWS.min(adds.len());
-        for &idx in &adds[..warm] {
-            prefetch_psq_chunk(net, idx, 0, 2);
+        let rows = net.feature_weights.as_ptr() as *const i16;
+        for seq_idx in 0..4 {
+            prefetch_psq_seq(rows, subs, adds, 0, seq_idx, 6);
         }
 
         // 192 + 192 + 128 lanes cover the 512-lane row
-        apply_psq_chunk_12(vals, dst, net, adds, subs, 0);
-        apply_psq_chunk_12(vals, dst, net, adds, subs, 192);
+        apply_psq_chunk_12(vals, dst, net, adds, subs, 0, 192);
+        apply_psq_chunk_12(vals, dst, net, adds, subs, 192, 384);
         apply_psq_chunk_8(vals, dst, net, adds, subs, 384);
     }
 }
@@ -1041,17 +1192,16 @@ pub fn refresh_side_with_finny(
     board_pieces: &[Bitboard; PIECE_NB],
     bases: &FeatureBases,
     view: usize,
+    net: &'static Network,
     dst: &mut [i16; HIDDEN_SIZE],
 ) {
-    let net = network();
     if !entry.initialized {
         entry.vals = net.feature_bias.vals;
         entry.pieces = [Bitboard::EMPTY; PIECE_NB];
         entry.initialized = true;
     }
-
-    let mut adds = [0u16; 32];
-    let mut subs = [0u16; 32];
+    let mut adds = [MaybeUninit::<u16>::uninit(); 32];
+    let mut subs = [MaybeUninit::<u16>::uninit(); 32];
     let mut add_count = 0usize;
     let mut sub_count = 0usize;
 
@@ -1069,20 +1219,23 @@ pub fn refresh_side_with_finny(
         let mut added = cur & !prev;
         while !added.is_empty() {
             let sq = added.pop_lsb();
-            adds[add_count] = (piece_base + ((sq as u8 ^ mask) as usize)) as u16;
+            adds[add_count].write((piece_base + ((sq as u8 ^ mask) as usize)) as u16);
             add_count += 1;
         }
         let mut removed = prev & !cur;
         while !removed.is_empty() {
             let sq = removed.pop_lsb();
-            subs[sub_count] = (piece_base + ((sq as u8 ^ mask) as usize)) as u16;
+            subs[sub_count].write((piece_base + ((sq as u8 ^ mask) as usize)) as u16);
             sub_count += 1;
         }
+
         entry.pieces[p] = cur;
     }
 
     if add_count > 0 || sub_count > 0 {
-        apply_psq_lists(&mut entry.vals, dst, net, &adds[..add_count], &subs[..sub_count]);
+        let add_slice = unsafe { std::slice::from_raw_parts(adds.as_ptr().cast::<u16>(), add_count) };
+        let sub_slice = unsafe { std::slice::from_raw_parts(subs.as_ptr().cast::<u16>(), sub_count) };
+        apply_psq_lists(&mut entry.vals, dst, net, add_slice, sub_slice);
     } else {
         *dst = entry.vals;
     }
@@ -1112,13 +1265,13 @@ impl FeatureDelta {
     }
 
     #[inline(always)]
-    pub fn add(&mut self, piece: Piece, sq: Square, bases: &FeatureBases, skip: Option<Color>) {
-        if skip != Some(Color::White) {
+    pub fn add(&mut self, piece: Piece, sq: Square, bases: &FeatureBases, skip: [bool; 2]) {
+        if !skip[0] {
             let view = Color::White as usize;
             self.adds[view][self.add_count[view] as usize] = bases.index(piece, sq, view) as u16;
             self.add_count[view] += 1;
         }
-        if skip != Some(Color::Black) {
+        if !skip[1] {
             let view = Color::Black as usize;
             self.adds[view][self.add_count[view] as usize] = bases.index(piece, sq, view) as u16;
             self.add_count[view] += 1;
@@ -1126,17 +1279,30 @@ impl FeatureDelta {
     }
 
     #[inline(always)]
-    pub fn sub(&mut self, piece: Piece, sq: Square, bases: &FeatureBases, skip: Option<Color>) {
-        if skip != Some(Color::White) {
+    pub fn sub(&mut self, piece: Piece, sq: Square, bases: &FeatureBases, skip: [bool; 2]) {
+        if !skip[0] {
             let view = Color::White as usize;
             self.subs[view][self.sub_count[view] as usize] = bases.index(piece, sq, view) as u16;
             self.sub_count[view] += 1;
         }
-        if skip != Some(Color::Black) {
+        if !skip[1] {
             let view = Color::Black as usize;
             self.subs[view][self.sub_count[view] as usize] = bases.index(piece, sq, view) as u16;
             self.sub_count[view] += 1;
         }
+    }
+
+    #[inline(always)]
+    pub fn prefetch_side(&self, net: &'static Network, side: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            unsafe {
+                prefetch_psq_list(net, &self.adds[side][..self.add_count[side] as usize]);
+                prefetch_psq_list(net, &self.subs[side][..self.sub_count[side] as usize]);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (net, side);
     }
 }
 
@@ -1212,8 +1378,7 @@ pub fn evaluate_scaled(board: &mut Board, mul: i32, div: i32) -> i32 {
         let threat_us = board.threat_side_immut(us);
         let threat_them = board.threat_side_immut(them);
         let raw = forward_multilayer_raw(board.accumulator_immut(), threat_us, threat_them, us, them, bucket, &ml.head);
-        return ((i128::from(raw) * i128::from(EVAL_SCALE) * i128::from(mul))
-            / (i128::from(QUANT_FOURTH) * i128::from(div))) as i32;
+        return ((raw * i64::from(EVAL_SCALE) * i64::from(mul)) / (QUANT_FOURTH * i64::from(div))) as i32;
     }
     evaluate_acc(board.accumulator_immut(), us, them, bucket, net) * mul / div
 }
@@ -1273,7 +1438,7 @@ const PAIRWISE_PACK_ORDER: [usize; 32] = {
 
 // first layer activated twice (CReLU + SCReLU), so double width
 pub const L2_IN: usize = 2 * L1_SIZE;
-pub const L2_SIZE: usize = 16;
+pub const L2_SIZE: usize = 32;
 pub const L3_SIZE: usize = 1;
 
 pub const QUANT_BITS: u32 = 6;
@@ -1295,6 +1460,7 @@ pub struct MultilayerNet {
 pub struct ThreatWeights {
     // TOTAL_THREATS * HIDDEN_SIZE rows of signed bytes
     pub rows: HugeBuffer<i8>,
+    pub has_pawn_pairs: bool,
 }
 
 #[cfg(test)]
@@ -1309,7 +1475,7 @@ impl ThreatWeights {
             state ^= state << 17;
             *value = (state >> 32) as i8;
         }
-        Self { rows }
+        Self { rows, has_pawn_pairs: false }
     }
 }
 
@@ -1323,9 +1489,11 @@ pub struct MultilayerHead {
     pub l1_bias: [[i32; L1_SIZE]; NUM_OUTPUT_BUCKETS],
     // [bucket][output][input]
     pub l2_weights: [[[i16; L2_IN]; L2_SIZE]; NUM_OUTPUT_BUCKETS],
+    pub l2_weights_t: [[[[i16; 16]; 4]; L2_IN / 2]; NUM_OUTPUT_BUCKETS],
     pub l2_bias: [[i32; L2_SIZE]; NUM_OUTPUT_BUCKETS],
     pub l3_weights: [[[i32; L3_SIZE]; L2_SIZE]; NUM_OUTPUT_BUCKETS],
     pub l3_bias: [[i32; L3_SIZE]; NUM_OUTPUT_BUCKETS],
+    pub l2_size: usize,
 }
 
 // build the AVX2-friendly first-layer copy from the logical weights.
@@ -1346,6 +1514,24 @@ fn rebuild_l1_transposed(head: &mut MultilayerHead) {
                     }
                 }
                 head.l1_weights_t[bucket][input_block * L1_OUTPUT_BLOCKS + output_block] = block;
+            }
+        }
+    }
+}
+
+fn rebuild_l2_transposed(head: &mut MultilayerHead) {
+    for bucket in 0..NUM_OUTPUT_BUCKETS {
+        for pair in 0..(L2_IN / 2) {
+            let i0 = pair * 2;
+            let i1 = i0 + 1;
+            for half in 0..4 {
+                let mut block = [0i16; 16];
+                for jj in 0..8 {
+                    let out = half * 8 + jj;
+                    block[jj * 2] = head.l2_weights[bucket][out][i0];
+                    block[jj * 2 + 1] = head.l2_weights[bucket][out][i1];
+                }
+                head.l2_weights_t[bucket][pair][half] = block;
             }
         }
     }
@@ -1394,8 +1580,8 @@ fn l1_forward_scalar(weights: &[[i8; HIDDEN_SIZE]; L1_SIZE], bias: &[i32; L1_SIZ
     }
 }
 
-fn l2_forward_scalar(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
-    for j in 0..L2_SIZE {
+fn l2_forward_scalar(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], l2_size: usize, out: &mut [i32; L2_SIZE]) {
+    for j in 0..l2_size {
         let mut sum = i64::from(bias[j]);
         for i in 0..L2_IN {
             sum += i64::from(input[i]) * i64::from(weights[j][i]);
@@ -1405,9 +1591,9 @@ fn l2_forward_scalar(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], i
 }
 
 #[inline(always)]
-fn l3_forward_raw(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE]) -> i64 {
+fn l3_forward_raw(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE], l2_size: usize) -> i64 {
     let mut result = i64::from(bias[0]);
-    for i in 0..L2_SIZE {
+    for i in 0..l2_size {
         let activated = input[i].max(0).min(QUANT_CUBED);
         result += i64::from(activated) * i64::from(weights[i][0]);
     }
@@ -1415,14 +1601,14 @@ fn l3_forward_raw(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], in
 }
 
 #[cfg(test)]
-fn l3_forward_scalar(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE]) -> i32 {
-    let result = l3_forward_raw(weights, bias, input);
+fn l3_forward_scalar(weights: &[[i32; L3_SIZE]; L2_SIZE], bias: &[i32; L3_SIZE], input: &[i32; L2_SIZE], l2_size: usize) -> i32 {
+    let result = l3_forward_raw(weights, bias, input, l2_size);
     (result * i64::from(EVAL_SCALE) / QUANT_FOURTH) as i32
 }
 
 // scalar reference for multilayer head
 #[cfg(test)]
-fn forward_scalar(psq: &Accumulator, threats: &ThreatAccumulator, us: usize, them: usize, bucket: usize, head: &MultilayerHead) -> i32 {
+fn forward_scalar(psq: &Accumulator, threats: &ThreatAccumulator, us: usize, them: usize, bucket: usize, head: &MultilayerHead, l2_size: usize) -> i32 {
     let mut input = [0u8; HIDDEN_SIZE];
     pairwise_side_scalar(&psq.vals[us], &threats.vals[us], (&mut input[..PAIR_COUNT]).try_into().unwrap());
     pairwise_side_scalar(&psq.vals[them], &threats.vals[them], (&mut input[PAIR_COUNT..]).try_into().unwrap());
@@ -1431,9 +1617,9 @@ fn forward_scalar(psq: &Accumulator, threats: &ThreatAccumulator, us: usize, the
     l1_forward_scalar(&head.l1_weights[bucket], &head.l1_bias[bucket], &input, &mut l1);
 
     let mut l2 = [0i32; L2_SIZE];
-    l2_forward_scalar(&head.l2_weights[bucket], &head.l2_bias[bucket], &l1, &mut l2);
+    l2_forward_scalar(&head.l2_weights[bucket], &head.l2_bias[bucket], &l1, head.l2_size, &mut l2);
 
-    l3_forward_scalar(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2)
+    l3_forward_scalar(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2, head.l2_size)
 }
 
 // the first layer can either consume pairwise bytes in logical order
@@ -1508,16 +1694,31 @@ fn l1_forward(
 }
 
 #[inline(always)]
-fn l2_forward(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+fn l2_forward(
+    weights: &[[i16; L2_IN]; L2_SIZE],
+    transposed: &[[[i16; 16]; 4]; L2_IN / 2],
+    bias: &[i32; L2_SIZE],
+    input: &[i16; L2_IN],
+    l2_size: usize,
+    out: &mut [i32; L2_SIZE],
+) {
     #[cfg(target_arch = "x86_64")]
     {
         if has_avx2() {
-            unsafe { l2_forward_avx2(weights, bias, input, out) };
+            if l2_size == 32 {
+                unsafe { l2_forward_avx2_32(transposed, bias, input, out) };
+            } else {
+                unsafe { l2_forward_avx2_16(transposed, bias, input, out) };
+            }
             return;
         }
     }
-    l2_forward_scalar(weights, bias, input, out)
+    let _ = transposed;
+    l2_forward_scalar(weights, bias, input, l2_size, out)
 }
+
+#[repr(C, align(64))]
+struct Align64<T>(T);
 
 // multilayer forward pass
 fn forward_multilayer_raw(
@@ -1529,17 +1730,17 @@ fn forward_multilayer_raw(
     bucket: usize,
     head: &MultilayerHead,
 ) -> i64 {
-    let mut input = [0u8; HIDDEN_SIZE];
-    let nnz_us = pairwise_side(&psq.vals[us], threat_us, (&mut input[..PAIR_COUNT]).try_into().unwrap());
-    let nnz_them = pairwise_side(&psq.vals[them], threat_them, (&mut input[PAIR_COUNT..]).try_into().unwrap());
+    let mut input = Align64([0u8; HIDDEN_SIZE]);
+    let nnz_us = pairwise_side(&psq.vals[us], threat_us, (&mut input.0[..PAIR_COUNT]).try_into().unwrap());
+    let nnz_them = pairwise_side(&psq.vals[them], threat_them, (&mut input.0[PAIR_COUNT..]).try_into().unwrap());
 
-    let mut l1 = [0i16; L2_IN];
-    l1_forward(&head.l1_weights[bucket], &head.l1_weights_t[bucket], &head.l1_bias[bucket], &input, [nnz_us, nnz_them], &mut l1);
+    let mut l1 = Align64([0i16; L2_IN]);
+    l1_forward(&head.l1_weights[bucket], &head.l1_weights_t[bucket], &head.l1_bias[bucket], &input.0, [nnz_us, nnz_them], &mut l1.0);
 
-    let mut l2 = [0i32; L2_SIZE];
-    l2_forward(&head.l2_weights[bucket], &head.l2_bias[bucket], &l1, &mut l2);
+    let mut l2 = Align64([0i32; L2_SIZE]);
+    l2_forward(&head.l2_weights[bucket], &head.l2_weights_t[bucket], &head.l2_bias[bucket], &l1.0, head.l2_size, &mut l2.0);
 
-    l3_forward_raw(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2)
+    l3_forward_raw(&head.l3_weights[bucket], &head.l3_bias[bucket], &l2.0, head.l2_size)
 }
 
 fn forward_multilayer(
@@ -1560,7 +1761,7 @@ fn forward_multilayer(
 pub const TOTAL_THREATS: usize = 60144;
 
 // max active threat features per position
-pub const MAX_THREATS: usize = 256;
+pub const MAX_THREATS: usize = 384;
 
 const THREAT_SENTINEL: u16 = u16::MAX;
 
@@ -1840,7 +2041,7 @@ impl ThreatList {
     }
 
     #[inline(always)]
-    fn push(&mut self, index: u16) {
+    pub(crate) fn push(&mut self, index: u16) {
         assert!(self.count < MAX_THREATS, "too many active threat features");
         self.indices[self.count].write(index);
         self.count += 1;
@@ -1927,8 +2128,8 @@ fn emit_attacker_threats(board: &Board, scan: &ThreatScan, view: Color, from: Sq
     }
 }
 
-// collect all threats for one side from scratch
-pub fn collect_threats(board: &Board, view: Color, out: &mut ThreatList) {
+// collect all threats for one side from scratch (unsorted, faster for accumulator refresh)
+pub fn collect_threats_unsorted(board: &Board, view: Color, out: &mut ThreatList) {
     out.count = 0;
     let scan = ThreatScan::new(board, view);
     let mut attackers = board.occupied & !scan.kings;
@@ -1936,6 +2137,11 @@ pub fn collect_threats(board: &Board, view: Color, out: &mut ThreatList) {
         let from = attackers.pop_lsb();
         emit_attacker_threats(board, &scan, view, from, out);
     }
+}
+
+// collect all threats for one side from scratch
+pub fn collect_threats(board: &Board, view: Color, out: &mut ThreatList) {
+    collect_threats_unsorted(board, view, out);
     out.sort();
 }
 
@@ -2018,8 +2224,7 @@ fn emit_attacker_threats_both(board: &Board, scan: &SharedThreatScan, from: Squa
     }
 }
 
-pub fn collect_threats_both_unsorted(board: &Board, need: [bool; 2], out: &mut [ThreatList; 2]) {
-    if need[0] {
+pub fn collect_threats_both_unsorted(board: &Board, need: [bool; 2], out: &mut [ThreatList; 2]) {    if need[0] {
         out[0].count = 0;
     }
     if need[1] {
@@ -2043,6 +2248,101 @@ fn push_threat_both(scan: &SharedThreatScan, attacker: Piece, from: Square, vict
         if let Some(index) = threat_index_fast(scan.tables, side, scan.masks[side], attacker, from, victim, to) {
             out[side].push(index);
         }
+    }
+}
+
+#[inline(always)]
+fn push_threat_to_sq(
+    scan: &SharedThreatScan,
+    attacker: Piece,
+    from: Square,
+    victim: Piece,
+    to_lbl_0: usize,
+    to_lbl_1: usize,
+    below_0: u64,
+    below_1: u64,
+    need: [bool; 2],
+    out: &mut [ThreatList; 2],
+) {
+    let a = attacker as usize;
+    let v = victim as usize;
+    debug_assert!(a < 12 && v < 12);
+    if need[0] {
+        let from_lbl = (from as u8 ^ scan.masks[0]) as usize;
+        let base = unsafe {
+            *scan
+                .tables
+                .attack_by_piece
+                .get_unchecked(0)
+                .get_unchecked(a)
+                .get_unchecked(v)
+                .get_unchecked(usize::from(from_lbl < to_lbl_0))
+        };
+        if base != THREAT_SENTINEL {
+            let attacks = unsafe { *scan.tables.pseudo_by_piece.get_unchecked(0).get_unchecked(a).get_unchecked(from_lbl) };
+            let offset = unsafe { *scan.tables.offsets_by_piece.get_unchecked(0).get_unchecked(a).get_unchecked(from_lbl) };
+            out[0].push(base + offset + (attacks.0 & below_0).count_ones() as u16);
+        }
+    }
+    if need[1] {
+        let from_lbl = (from as u8 ^ scan.masks[1]) as usize;
+        let base = unsafe {
+            *scan
+                .tables
+                .attack_by_piece
+                .get_unchecked(1)
+                .get_unchecked(a)
+                .get_unchecked(v)
+                .get_unchecked(usize::from(from_lbl < to_lbl_1))
+        };
+        if base != THREAT_SENTINEL {
+            let attacks = unsafe { *scan.tables.pseudo_by_piece.get_unchecked(1).get_unchecked(a).get_unchecked(from_lbl) };
+            let offset = unsafe { *scan.tables.offsets_by_piece.get_unchecked(1).get_unchecked(a).get_unchecked(from_lbl) };
+            out[1].push(base + offset + (attacks.0 & below_1).count_ones() as u16);
+        }
+    }
+}
+
+pub(crate) struct OccBeforeSliders {
+    pub squares: [Square; 4],
+    pub bishop: [Bitboard; 4],
+    pub rook: [Bitboard; 4],
+    pub has_bishop: bool,
+    pub has_rook: bool,
+    pub len: usize,
+}
+
+impl OccBeforeSliders {
+    #[inline(always)]
+    fn empty() -> Self {
+        Self {
+            squares: [Square::None; 4],
+            bishop: [Bitboard::EMPTY; 4],
+            rook: [Bitboard::EMPTY; 4],
+            has_bishop: false,
+            has_rook: false,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn bishop_or_compute(&self, sq: Square, occ_before: Bitboard, tables: &crate::attacks::SliderTables) -> Bitboard {
+        for i in 0..self.len {
+            if self.squares[i] == sq {
+                return self.bishop[i];
+            }
+        }
+        tables.bishop_attacks(sq, occ_before)
+    }
+
+    #[inline(always)]
+    fn rook_or_compute(&self, sq: Square, occ_before: Bitboard, tables: &crate::attacks::SliderTables) -> Bitboard {
+        for i in 0..self.len {
+            if self.squares[i] == sq {
+                return self.rook[i];
+            }
+        }
+        tables.rook_attacks(sq, occ_before)
     }
 }
 
@@ -2108,6 +2408,8 @@ pub fn append_changed_square_threats_both(board: &Board, scan: &SharedThreatScan
 
         let sq_lbl_0 = (sq as u8 ^ scan.masks[0]) as usize;
         let sq_lbl_1 = (sq as u8 ^ scan.masks[1]) as usize;
+        let below_0 = (1u64 << sq_lbl_0) - 1;
+        let below_1 = (1u64 << sq_lbl_1) - 1;
 
         let mut targets = threat_attacks_with(scan.slider_tables, piece, sq, board.occupied) & !scan.kings & scan.victims[pkind];
         if !targets.is_empty() {
@@ -2121,16 +2423,89 @@ pub fn append_changed_square_threats_both(board: &Board, scan: &SharedThreatScan
         let mut attackers = attackers_to_square(&board.pieces, board.occupied, sq, scan.slider_tables, pkind) & !changed;
         while !attackers.is_empty() {
             let from = attackers.pop_lsb();
-            let attacker = board.piece_on[from];
-            let from_lbl_0 = (from as u8 ^ scan.masks[0]) as usize;
-            let from_lbl_1 = (from as u8 ^ scan.masks[1]) as usize;
-            let emitter = ThreatEmitter::new(scan, attacker as usize, need, from_lbl_0, from_lbl_1);
-            emitter.push(piece, sq, out);
+            push_threat_to_sq(
+                scan,
+                board.piece_on[from],
+                from,
+                piece,
+                sq_lbl_0,
+                sq_lbl_1,
+                below_0,
+                below_1,
+                need,
+                out,
+            );
         }
     }
 }
 
-pub fn collect_xray_threat_diffs_both(
+pub(crate) fn append_before_changed_square_threats_both(
+    board: &Board,
+    scan: &SharedThreatScan,
+    changed: Bitboard,
+    occ_before: Bitboard,
+    before_entries: &[(Square, Piece); 2],
+    before_len: usize,
+    slider_cache: &OccBeforeSliders,
+    need: [bool; 2],
+    out: &mut [ThreatList; 2],
+) {
+    let non_changed_victims = !scan.kings & !changed;
+
+    for i in 0..before_len {
+        let (sq, piece) = before_entries[i];
+        let pkind = piece.piece_type() as usize;
+
+        let sq_lbl_0 = (sq as u8 ^ scan.masks[0]) as usize;
+        let sq_lbl_1 = (sq as u8 ^ scan.masks[1]) as usize;
+        let below_0 = (1u64 << sq_lbl_0) - 1;
+        let below_1 = (1u64 << sq_lbl_1) - 1;
+
+        let att = threat_attacks_with(scan.slider_tables, piece, sq, occ_before);
+        let mut targets = att & scan.victims[pkind] & non_changed_victims;
+        if !targets.is_empty() {
+            let emitter = ThreatEmitter::new(scan, piece as usize, need, sq_lbl_0, sq_lbl_1);
+            while !targets.is_empty() {
+                let to = targets.pop_lsb();
+                emitter.push(board.piece_on[to], to, out);
+            }
+        }
+
+        if before_len == 2 {
+            let (other_sq, other_piece) = before_entries[i ^ 1];
+            if att.contains(other_sq) {
+                push_threat_both(scan, piece, sq, other_piece, other_sq, need, out);
+            }
+        }
+
+        let mut attackers = attackers_to_square_before(
+            &board.pieces,
+            occ_before,
+            sq,
+            scan.slider_tables,
+            pkind,
+            changed,
+            slider_cache,
+        );
+        while !attackers.is_empty() {
+            let from = attackers.pop_lsb();
+            push_threat_to_sq(
+                scan,
+                board.piece_on[from],
+                from,
+                piece,
+                sq_lbl_0,
+                sq_lbl_1,
+                below_0,
+                below_1,
+                need,
+                out,
+            );
+        }
+    }
+}
+
+pub(crate) fn collect_xray_threat_diffs_both(
     board: &Board,
     scan: &SharedThreatScan,
     changed: Bitboard,
@@ -2139,26 +2514,32 @@ pub fn collect_xray_threat_diffs_both(
     need: [bool; 2],
     subs: &mut [ThreatList; 2],
     adds: &mut [ThreatList; 2],
-) {
+) -> OccBeforeSliders {
+    let mut cache = OccBeforeSliders::empty();
     let occ_delta = occ_before ^ occ_after;
     if occ_delta.is_empty() {
-        return;
+        return cache;
+    }
+
+    let mut d = occ_delta;
+    while !d.is_empty() {
+        cache.squares[cache.len] = d.pop_lsb();
+        cache.len += 1;
     }
 
     let non_changed = !changed;
     let non_changed_victims = non_changed & !scan.kings;
-    let queens = board.pieces[Piece::WhiteQueen] | board.pieces[Piece::BlackQueen];
+    let queens = scan.by_type[PieceType::Queen as usize];
 
     let tables = scan.slider_tables;
-    let diag_pieces = (board.pieces[Piece::WhiteBishop] | board.pieces[Piece::BlackBishop] | queens) & non_changed;
+    let diag_pieces = (scan.by_type[PieceType::Bishop as usize] | queens) & non_changed;
     if !diag_pieces.is_empty() {
+        cache.has_bishop = true;
         let mut diag_sliders = Bitboard::EMPTY;
-        let mut d = occ_delta;
-        while !d.is_empty() {
-            let sq = d.pop_lsb();
-            // only occ_before is needed: the first changed square on a slider's
-            // ray is occupied in occ_before and sees the slider from there
-            diag_sliders |= tables.bishop_attacks(sq, occ_before) & diag_pieces;
+        for i in 0..cache.len {
+            let att = tables.bishop_attacks(cache.squares[i], occ_before);
+            cache.bishop[i] = att;
+            diag_sliders |= att & diag_pieces;
         }
         while !diag_sliders.is_empty() {
             let from = diag_sliders.pop_lsb();
@@ -2169,33 +2550,34 @@ pub fn collect_xray_threat_diffs_both(
             let att_b = tables.bishop_attacks(from, occ_before) & vic_mask;
             let att_a = tables.bishop_attacks(from, occ_after) & vic_mask;
 
-            // Precompute invariant values for both sides for this attacker/from
-            let a = attacker as usize;
-            let from_lbl_0 = (from as u8 ^ scan.masks[0]) as usize;
-            let from_lbl_1 = (from as u8 ^ scan.masks[1]) as usize;
-            let emitter = ThreatEmitter::new(scan, a, need, from_lbl_0, from_lbl_1);
-
             let mut lost = att_b & !att_a;
-            while !lost.is_empty() {
-                let to = lost.pop_lsb();
-                emitter.push(board.piece_on[to], to, subs);
-            }
-
             let mut gained = att_a & !att_b;
-            while !gained.is_empty() {
-                let to = gained.pop_lsb();
-                emitter.push(board.piece_on[to], to, adds);
+            if !lost.is_empty() || !gained.is_empty() {
+                let from_lbl_0 = (from as u8 ^ scan.masks[0]) as usize;
+                let from_lbl_1 = (from as u8 ^ scan.masks[1]) as usize;
+                let emitter = ThreatEmitter::new(scan, attacker as usize, need, from_lbl_0, from_lbl_1);
+
+                while !lost.is_empty() {
+                    let to = lost.pop_lsb();
+                    emitter.push(board.piece_on[to], to, subs);
+                }
+
+                while !gained.is_empty() {
+                    let to = gained.pop_lsb();
+                    emitter.push(board.piece_on[to], to, adds);
+                }
             }
         }
     }
 
-    let orth_pieces = (board.pieces[Piece::WhiteRook] | board.pieces[Piece::BlackRook] | queens) & non_changed;
+    let orth_pieces = (scan.by_type[PieceType::Rook as usize] | queens) & non_changed;
     if !orth_pieces.is_empty() {
+        cache.has_rook = true;
         let mut orth_sliders = Bitboard::EMPTY;
-        let mut d = occ_delta;
-        while !d.is_empty() {
-            let sq = d.pop_lsb();
-            orth_sliders |= tables.rook_attacks(sq, occ_before) & orth_pieces;
+        for i in 0..cache.len {
+            let att = tables.rook_attacks(cache.squares[i], occ_before);
+            cache.rook[i] = att;
+            orth_sliders |= att & orth_pieces;
         }
         while !orth_sliders.is_empty() {
             let from = orth_sliders.pop_lsb();
@@ -2206,29 +2588,29 @@ pub fn collect_xray_threat_diffs_both(
             let att_b = tables.rook_attacks(from, occ_before) & vic_mask;
             let att_a = tables.rook_attacks(from, occ_after) & vic_mask;
 
-            // Precompute invariant values for both sides for this attacker/from
-            let a = attacker as usize;
-            let from_lbl_0 = (from as u8 ^ scan.masks[0]) as usize;
-            let from_lbl_1 = (from as u8 ^ scan.masks[1]) as usize;
-            let emitter = ThreatEmitter::new(scan, a, need, from_lbl_0, from_lbl_1);
-
             let mut lost = att_b & !att_a;
-            while !lost.is_empty() {
-                let to = lost.pop_lsb();
-                emitter.push(board.piece_on[to], to, subs);
-            }
-
             let mut gained = att_a & !att_b;
-            while !gained.is_empty() {
-                let to = gained.pop_lsb();
-                emitter.push(board.piece_on[to], to, adds);
+            if !lost.is_empty() || !gained.is_empty() {
+                let from_lbl_0 = (from as u8 ^ scan.masks[0]) as usize;
+                let from_lbl_1 = (from as u8 ^ scan.masks[1]) as usize;
+                let emitter = ThreatEmitter::new(scan, attacker as usize, need, from_lbl_0, from_lbl_1);
+
+                while !lost.is_empty() {
+                    let to = lost.pop_lsb();
+                    emitter.push(board.piece_on[to], to, subs);
+                }
+
+                while !gained.is_empty() {
+                    let to = gained.pop_lsb();
+                    emitter.push(board.piece_on[to], to, adds);
+                }
             }
         }
     }
+
+    cache
 }
 
-// every piece of either color that can attack sq under the given occupancy,
-// restricted to the attacker types that may threaten a piece of victim_kind
 #[inline(always)]
 fn attackers_to_square(
     pieces: &[Bitboard; PIECE_NB],
@@ -2241,23 +2623,82 @@ fn attackers_to_square(
 
     let knights = pieces[Piece::WhiteKnight as usize] | pieces[Piece::BlackKnight as usize];
     let queens = pieces[Piece::WhiteQueen as usize] | pieces[Piece::BlackQueen as usize];
-    let mut attackers = knight_attacks(sq) & knights;
+    let mut attackers = if !knights.is_empty() {
+        knight_attacks(sq) & knights
+    } else {
+        Bitboard::EMPTY
+    };
 
-    // a queen can only be threatened by knights and queens
     if victim_kind == PieceType::Queen as usize {
-        return attackers | (tables.bishop_attacks(sq, occ) | tables.rook_attacks(sq, occ)) & queens;
+        if !queens.is_empty() {
+            attackers |= (tables.bishop_attacks(sq, occ) | tables.rook_attacks(sq, occ)) & queens;
+        }
+        return attackers;
     }
 
-    let bishops = pieces[Piece::WhiteBishop as usize] | pieces[Piece::BlackBishop as usize];
-    let rooks = pieces[Piece::WhiteRook as usize] | pieces[Piece::BlackRook as usize];
-    attackers |= tables.bishop_attacks(sq, occ) & (bishops | queens);
-    attackers |= tables.rook_attacks(sq, occ) & (rooks | queens);
+    let bq = pieces[Piece::WhiteBishop as usize] | pieces[Piece::BlackBishop as usize] | queens;
+    if !bq.is_empty() {
+        attackers |= tables.bishop_attacks(sq, occ) & bq;
+    }
+    let rq = pieces[Piece::WhiteRook as usize] | pieces[Piece::BlackRook as usize] | queens;
+    if !rq.is_empty() {
+        attackers |= tables.rook_attacks(sq, occ) & rq;
+    }
 
-    // pawns cannot threaten bishops
     if victim_kind != PieceType::Bishop as usize {
-        // black pawn on sq attacks squares a white pawn attacks it from
         attackers |= pawn_attacks(Color::Black, sq) & pieces[Piece::WhitePawn as usize]
             | pawn_attacks(Color::White, sq) & pieces[Piece::BlackPawn as usize];
+    }
+
+    attackers
+}
+
+#[inline(always)]
+fn attackers_to_square_before(
+    pieces: &[Bitboard; PIECE_NB],
+    occ_before: Bitboard,
+    sq: Square,
+    tables: &crate::attacks::SliderTables,
+    victim_kind: usize,
+    changed: Bitboard,
+    slider_cache: &OccBeforeSliders,
+) -> Bitboard {
+    use crate::attacks::{knight_attacks, pawn_attacks};
+
+    let non_changed = !changed;
+    let knights = (pieces[Piece::WhiteKnight as usize] | pieces[Piece::BlackKnight as usize]) & non_changed;
+    let queens = (pieces[Piece::WhiteQueen as usize] | pieces[Piece::BlackQueen as usize]) & non_changed;
+    let mut attackers = if !knights.is_empty() {
+        knight_attacks(sq) & knights
+    } else {
+        Bitboard::EMPTY
+    };
+
+    if victim_kind == PieceType::Queen as usize {
+        if !queens.is_empty() {
+            if slider_cache.has_bishop {
+                attackers |= slider_cache.bishop_or_compute(sq, occ_before, tables) & queens;
+            }
+            if slider_cache.has_rook {
+                attackers |= slider_cache.rook_or_compute(sq, occ_before, tables) & queens;
+            }
+        }
+        return attackers;
+    }
+
+    if slider_cache.has_bishop {
+        let bq = (pieces[Piece::WhiteBishop as usize] | pieces[Piece::BlackBishop as usize]) & non_changed | queens;
+        attackers |= slider_cache.bishop_or_compute(sq, occ_before, tables) & bq;
+    }
+    if slider_cache.has_rook {
+        let rq = (pieces[Piece::WhiteRook as usize] | pieces[Piece::BlackRook as usize]) & non_changed | queens;
+        attackers |= slider_cache.rook_or_compute(sq, occ_before, tables) & rq;
+    }
+
+    if victim_kind != PieceType::Bishop as usize {
+        attackers |= (pawn_attacks(Color::Black, sq) & pieces[Piece::WhitePawn as usize]
+            | pawn_attacks(Color::White, sq) & pieces[Piece::BlackPawn as usize])
+            & non_changed;
     }
 
     attackers
@@ -2333,33 +2774,47 @@ pub fn refresh_side(&mut self, side: usize, list: &ThreatList, weights: &ThreatW
 // let hardware prefetcher pull the rest
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn prefetch_threat_row(weights: &ThreatWeights, index: u16) {
+unsafe fn prefetch_lines(ptr: *const i8, lines: usize) {
     use std::arch::x86_64::*;
     unsafe {
-        let row = weights.rows.as_ptr().add(index as usize * HIDDEN_SIZE) as *const i8;
-        _mm_prefetch(row, _MM_HINT_T0);
-        _mm_prefetch(row.add(64), _MM_HINT_T0);
-        _mm_prefetch(row.add(128), _MM_HINT_T0);
-        _mm_prefetch(row.add(256), _MM_HINT_T0);
-    }
-}
-
-// prefetch one chunk (base..base + lines * 64) of a row
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn prefetch_threat_chunk(weights: &ThreatWeights, index: u16, base: usize, lines: usize) {
-    use std::arch::x86_64::*;
-    unsafe {
-        let chunk = weights.rows.as_ptr().add(index as usize * HIDDEN_SIZE + base) as *const i8;
-        let mut line = 0;
-        while line < lines {
-            _mm_prefetch(chunk.add(line * 64), _MM_HINT_T0);
-            line += 1;
+        let mut i = 0;
+        while i < lines {
+            _mm_prefetch(ptr.add(i * 64), _MM_HINT_T0);
+            i += 1;
         }
     }
 }
 
-// 192 hidden lanes (12 YMM accumulators)
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_threat_seq(rows: *const i8, subs: &[u16], adds: &[u16], base: usize, seq_idx: usize, lines: usize) {
+    unsafe {
+        if seq_idx < subs.len() {
+            prefetch_lines(rows.add(subs[seq_idx] as usize * HIDDEN_SIZE + base), lines);
+        } else {
+            let add_idx = seq_idx - subs.len();
+            if add_idx < adds.len() {
+                prefetch_lines(rows.add(adds[add_idx] as usize * HIDDEN_SIZE + base), lines);
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub fn prefetch_threat_delta(weights: &ThreatWeights, subs: &[u16], adds: &[u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        unsafe {
+            let rows = weights.rows.as_ptr();
+            for seq_idx in 0..4 {
+                prefetch_threat_seq(rows, subs, adds, 0, seq_idx, 3);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (weights, subs, adds);
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn apply_threat_chunk_12(
@@ -2369,6 +2824,7 @@ unsafe fn apply_threat_chunk_12(
     subs: &[u16],
     adds: &[u16],
     base: usize,
+    next_base: usize,
 ) {
     use std::arch::x86_64::*;
     unsafe {
@@ -2386,14 +2842,20 @@ unsafe fn apply_threat_chunk_12(
         let mut a10 = _mm256_load_si256(s.add(10));
         let mut a11 = _mm256_load_si256(s.add(11));
 
-        // One prefetch per row, a few rows ahead. The old code issued one per
-        // cache line of the whole row, which saturated the line fill buffers
-        // and made _mm_prefetch itself a top profiler entry.
         const PREFETCH_AHEAD: usize = 4;
         let rows = weights.rows.as_ptr();
+        let next_lines = if next_base == 384 { 2 } else { 3 };
         for (n, &idx) in subs.iter().enumerate() {
-            if let Some(&ahead) = subs.get(n + PREFETCH_AHEAD) {
-                _mm_prefetch(rows.add(ahead as usize * HIDDEN_SIZE + base), _MM_HINT_T0);
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < subs.len() {
+                prefetch_lines(rows.add(subs[ahead] as usize * HIDDEN_SIZE + base), 3);
+            } else {
+                let rem = ahead - subs.len();
+                if rem < adds.len() {
+                    prefetch_lines(rows.add(adds[rem] as usize * HIDDEN_SIZE + base), 3);
+                } else {
+                    prefetch_threat_seq(rows, subs, adds, next_base, rem - adds.len(), next_lines);
+                }
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -2410,8 +2872,11 @@ unsafe fn apply_threat_chunk_12(
             a11 = _mm256_sub_epi16(a11, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(176) as *const __m128i)));
         }
         for (n, &idx) in adds.iter().enumerate() {
-            if let Some(&ahead) = adds.get(n + PREFETCH_AHEAD) {
-                _mm_prefetch(rows.add(ahead as usize * HIDDEN_SIZE + base), _MM_HINT_T0);
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < adds.len() {
+                prefetch_lines(rows.add(adds[ahead] as usize * HIDDEN_SIZE + base), 3);
+            } else {
+                prefetch_threat_seq(rows, subs, adds, next_base, ahead - adds.len(), next_lines);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -2444,7 +2909,6 @@ unsafe fn apply_threat_chunk_12(
     }
 }
 
-// 128 hidden lanes (8 YMM accumulators)
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_SIZE], weights: &ThreatWeights, subs: &[u16], adds: &[u16], base: usize) {
@@ -2460,8 +2924,18 @@ unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_
         let mut a6 = _mm256_load_si256(s.add(6));
         let mut a7 = _mm256_load_si256(s.add(7));
 
+        const PREFETCH_AHEAD: usize = 4;
         let rows = weights.rows.as_ptr();
-        for &idx in subs {
+        for (n, &idx) in subs.iter().enumerate() {
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < subs.len() {
+                prefetch_lines(rows.add(subs[ahead] as usize * HIDDEN_SIZE + base), 2);
+            } else {
+                let rem = ahead - subs.len();
+                if rem < adds.len() {
+                    prefetch_lines(rows.add(adds[rem] as usize * HIDDEN_SIZE + base), 2);
+                }
+            }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
             a1 = _mm256_sub_epi16(a1, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(16) as *const __m128i)));
@@ -2472,7 +2946,11 @@ unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_
             a6 = _mm256_sub_epi16(a6, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(96) as *const __m128i)));
             a7 = _mm256_sub_epi16(a7, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(112) as *const __m128i)));
         }
-        for &idx in adds {
+        for (n, &idx) in adds.iter().enumerate() {
+            let ahead = n + PREFETCH_AHEAD;
+            if ahead < adds.len() {
+                prefetch_lines(rows.add(adds[ahead] as usize * HIDDEN_SIZE + base), 2);
+            }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
             a1 = _mm256_add_epi16(a1, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(16) as *const __m128i)));
@@ -2500,21 +2978,13 @@ unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_
 #[target_feature(enable = "avx2")]
 unsafe fn apply_threat_delta_from_avx2(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_SIZE], weights: &ThreatWeights, subs: &[u16], adds: &[u16]) {
     unsafe {
-        // warm only the first chunk (128 bytes) of the first 1-2 rows
-        // hardware prefetcher will pull the rest
-        const WARM_ROWS: usize = 2;
-        let warm = WARM_ROWS.min(subs.len());
-        for &idx in &subs[..warm] {
-            prefetch_threat_chunk(weights, idx, 0, 2);
-        }
-        let warm = WARM_ROWS.min(adds.len());
-        for &idx in &adds[..warm] {
-            prefetch_threat_chunk(weights, idx, 0, 2);
+        let rows = weights.rows.as_ptr();
+        for seq_idx in 0..4 {
+            prefetch_threat_seq(rows, subs, adds, 0, seq_idx, 1);
         }
 
-        // a short list is fully warmed above
-        apply_threat_chunk_12(dst, src, weights, subs, adds, 0);
-        apply_threat_chunk_12(dst, src, weights, subs, adds, 192);
+        apply_threat_chunk_12(dst, src, weights, subs, adds, 0, 192);
+        apply_threat_chunk_12(dst, src, weights, subs, adds, 192, 384);
         apply_threat_chunk_8(dst, src, weights, subs, adds, 384);
     }
 }
@@ -2593,6 +3063,13 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
         let rows = weights.rows.as_ptr();
         let len = list.len();
 
+        // Prefetch first 4 rows before entering the first loop
+        for &idx in list.iter().take(4) {
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE), 3);
+        }
+
+        let main_end = len.saturating_sub(4);
+
         // First 192 lanes (12 YMM = 12 * 16 = 192 i16 = 384 bytes)
         let mut a0 = _mm256_setzero_si256();
         let mut a1 = _mm256_setzero_si256();
@@ -2607,12 +3084,14 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
         let mut a10 = _mm256_setzero_si256();
         let mut a11 = _mm256_setzero_si256();
 
-        let main_end = len.saturating_sub(4);
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                let ahead = list[n + 4];
-                let p = rows.add(ahead as usize * HIDDEN_SIZE) as *const i8;
-                _mm_prefetch(p, _MM_HINT_T0);
+                prefetch_lines(rows.add(list[n + 4] as usize * HIDDEN_SIZE), 3);
+            } else {
+                let rem = n + 4 - len;
+                if rem < len {
+                    prefetch_lines(rows.add(list[rem] as usize * HIDDEN_SIZE + 192), 3);
+                }
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -2659,9 +3138,12 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
 
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                let ahead = list[n + 4];
-                let p = rows.add(ahead as usize * HIDDEN_SIZE + 192) as *const i8;
-                _mm_prefetch(p, _MM_HINT_T0);
+                prefetch_lines(rows.add(list[n + 4] as usize * HIDDEN_SIZE + 192), 3);
+            } else {
+                let rem = n + 4 - len;
+                if rem < len {
+                    prefetch_lines(rows.add(list[rem] as usize * HIDDEN_SIZE + 384), 2);
+                }
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + 192);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -2704,9 +3186,7 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
 
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                let ahead = list[n + 4];
-                let p = rows.add(ahead as usize * HIDDEN_SIZE + 384) as *const i8;
-                _mm_prefetch(p, _MM_HINT_T0);
+                prefetch_lines(rows.add(list[n + 4] as usize * HIDDEN_SIZE + 384), 2);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + 384);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -2739,11 +3219,11 @@ mod tests {
 
     #[test]
     fn king_buckets_cover_the_new_layout() {
-        let mut seen = [false; NUM_INPUT_BUCKETS];
+        let mut seen = [false; NUM_KING_BUCKETS];
         for s in 0..64u8 {
             let sq = Square::new(s);
             let bucket = king_bucket(sq);
-            assert!(bucket < NUM_INPUT_BUCKETS);
+            assert!(bucket < NUM_KING_BUCKETS);
             seen[bucket] = true;
             // horizontal mirroring: both files of a mirrored pair share a bucket
             let mirrored = Square::from_coords(7 - sq.file(), sq.rank());
@@ -2849,6 +3329,8 @@ mod tests {
             head.l3_bias[bucket][0] = rng.centered(4096);
         }
         rebuild_l1_transposed(&mut net.head);
+        rebuild_l2_transposed(&mut net.head);
+        net.head.l2_size = L2_SIZE;
         net
     }
 
@@ -2970,9 +3452,9 @@ mod tests {
                 }
                 for bucket in 0..NUM_OUTPUT_BUCKETS {
                     let mut expected = [0i32; L2_SIZE];
-                    l2_forward_scalar(&net.head.l2_weights[bucket], &net.head.l2_bias[bucket], &input, &mut expected);
+                    l2_forward_scalar(&net.head.l2_weights[bucket], &net.head.l2_bias[bucket], &input, L2_SIZE, &mut expected);
                     let mut actual = [0i32; L2_SIZE];
-                    unsafe { l2_forward_avx2(&net.head.l2_weights[bucket], &net.head.l2_bias[bucket], &input, &mut actual) };
+                    unsafe { l2_forward_avx2_32(&net.head.l2_weights_t[bucket], &net.head.l2_bias[bucket], &input, &mut actual) };
                     assert_eq!(actual, expected, "bucket {bucket}");
                 }
             }
@@ -2988,7 +3470,7 @@ mod tests {
             let us = (rng.next() & 1) as usize;
             let them = us ^ 1;
             for bucket in 0..NUM_OUTPUT_BUCKETS {
-                let expected = forward_scalar(&psq, &threat, us, them, bucket, &net.head);
+                let expected = forward_scalar(&psq, &threat, us, them, bucket, &net.head, net.head.l2_size);
                 let actual = forward_multilayer(&psq, &threat.vals[us], &threat.vals[them], us, them, bucket, &net.head);
                 assert_eq!(actual, expected, "bucket {bucket}");
             }
@@ -3024,14 +3506,14 @@ mod tests {
     #[test]
     fn multilayer_loader_reads_the_disk_layout() {
         let mut bytes = vec![0u8; MULTILAYER_NET_BYTES];
-        let ft_bytes = FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS * HIDDEN_SIZE * 2;
+        let ft_bytes = FEATURES_PER_BUCKET * NUM_KING_BUCKETS * HIDDEN_SIZE * 2;
         let threat_bytes = TOTAL_THREATS * HIDDEN_SIZE;
         let bias_bytes = HIDDEN_SIZE * 2;
         let l1_bytes = HIDDEN_SIZE * L1_SIZE * NUM_OUTPUT_BUCKETS;
         let l1_bias_bytes = NUM_OUTPUT_BUCKETS * L1_SIZE * 4;
-        let l2_bytes = L2_IN * NUM_OUTPUT_BUCKETS * L2_SIZE * 4;
-        let l2_bias_bytes = NUM_OUTPUT_BUCKETS * L2_SIZE * 4;
-        let l3_bytes = L2_SIZE * NUM_OUTPUT_BUCKETS * 4;
+        let l2_bytes = L2_IN * NUM_OUTPUT_BUCKETS * 16 * 4;
+        let l2_bias_bytes = NUM_OUTPUT_BUCKETS * 16 * 4;
+        let l3_bytes = 16 * NUM_OUTPUT_BUCKETS * 4;
 
         let put_i16 = |bytes: &mut [u8], offset: usize, value: i16| {
             bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
@@ -3041,7 +3523,7 @@ mod tests {
         };
 
         // last piece-square feature, last lane
-        let last_feature = FEATURES_PER_BUCKET * NUM_INPUT_BUCKETS - 1;
+        let last_feature = FEATURES_PER_BUCKET * NUM_KING_BUCKETS - 1;
         put_i16(&mut bytes, last_feature * HIDDEN_SIZE * 2 + 511 * 2, -1234);
         // last threat row, last lane: a signed byte, so 0x80 is -128
         bytes[ft_bytes + (TOTAL_THREATS - 1) * HIDDEN_SIZE + 511] = 0x80;
@@ -3052,9 +3534,9 @@ mod tests {
         let l1_bias_base = l1_base + l1_bytes;
         put_i32(&mut bytes, l1_bias_base + (7 * L1_SIZE + 31) * 4, 123_456);
         let l2_base = l1_bias_base + l1_bias_bytes;
-        put_i32(&mut bytes, l2_base + ((63 * NUM_OUTPUT_BUCKETS + 7) * L2_SIZE + 15) * 4, -123);
+        put_i32(&mut bytes, l2_base + ((63 * NUM_OUTPUT_BUCKETS + 7) * 16 + 15) * 4, -123);
         let l2_bias_base = l2_base + l2_bytes;
-        put_i32(&mut bytes, l2_bias_base + (7 * L2_SIZE + 15) * 4, 4242);
+        put_i32(&mut bytes, l2_bias_base + (7 * 16 + 15) * 4, 4242);
         let l3_base = l2_bias_base + l2_bias_bytes;
         put_i32(&mut bytes, l3_base + (15 * NUM_OUTPUT_BUCKETS + 7) * 4, 99);
         let l3_bias_base = l3_base + l3_bytes;
@@ -3370,8 +3852,8 @@ unsafe fn pairwise_side_avx2<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], threa
     unsafe {
         // both arrays come from 64-byte aligned accumulators and every load
         // below is at a multiple of 32 bytes
-        assert_eq!(psq.as_ptr() as usize % 32, 0, "pairwise input must be 32-byte aligned");
-        assert_eq!(threats.as_ptr() as usize % 32, 0, "pairwise input must be 32-byte aligned");
+        debug_assert_eq!(psq.as_ptr() as usize % 32, 0, "pairwise input must be 32-byte aligned");
+        debug_assert_eq!(threats.as_ptr() as usize % 32, 0, "pairwise input must be 32-byte aligned");
         let psq_ptr = psq.as_ptr();
         let threat_ptr = threats.as_ptr();
 
@@ -3415,26 +3897,6 @@ unsafe fn pairwise_side_avx2<const PACKED: bool>(psq: &[i16; HIDDEN_SIZE], threa
 // Unpacks one byte of the nonzero-block mask into its set bit positions.
 // All 8 slots are written so the fill loop stays branchless; callers keep
 // slack at the end of the index buffer.
-const fn build_nnz_table() -> [[u8; 8]; 256] {
-    let mut table = [[0u8; 8]; 256];
-    let mut byte = 0usize;
-    while byte < 256 {
-        let mut n = 0usize;
-        let mut bit = 0usize;
-        while bit < 8 {
-            if byte & (1 << bit) != 0 {
-                table[byte][n] = bit as u8;
-                n += 1;
-            }
-            bit += 1;
-        }
-        byte += 1;
-    }
-    table
-}
-
-static NNZ_TABLE: [[u8; 8]; 256] = build_nnz_table();
-
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn l1_forward_avx2(
@@ -3447,10 +3909,6 @@ unsafe fn l1_forward_avx2(
     use std::arch::x86_64::*;
     unsafe {
         let ones = _mm256_set1_epi16(1);
-        // 32 outputs, 8 lanes each: no horizontal add at the end.
-        // Two blocks are processed per iteration into two independent
-        // accumulator sets, which halves the loop trip count and breaks the
-        // dependency chain on acc0..3.
         let mut acc0 = _mm256_setzero_si256();
         let mut acc1 = _mm256_setzero_si256();
         let mut acc2 = _mm256_setzero_si256();
@@ -3459,22 +3917,6 @@ unsafe fn l1_forward_avx2(
         let mut acc5 = _mm256_setzero_si256();
         let mut acc6 = _mm256_setzero_si256();
         let mut acc7 = _mm256_setzero_si256();
-
-        // Expand the mask into a dense list of block indices first: 16
-        // branchless table lookups instead of 128 dependent tzcnt steps.
-        let mut idx_buf = [0u16; 128 + 8];
-        let mut count = 0usize;
-        let mut base = 0u16;
-        for chunk in [nnz[0].to_le_bytes(), nnz[1].to_le_bytes()] {
-            for &byte in chunk.iter() {
-                let entry = &NNZ_TABLE[byte as usize];
-                for k in 0..8 {
-                    idx_buf[count + k] = base + entry[k] as u16;
-                }
-                count += byte.count_ones() as usize;
-                base += 8;
-            }
-        }
 
         macro_rules! block4 {
             ($index:expr, $a0:ident, $a1:ident, $a2:ident, $a3:ident) => {{
@@ -3488,15 +3930,34 @@ unsafe fn l1_forward_avx2(
             }};
         }
 
-        let mut i = 0usize;
-        while i + 1 < count {
-            block4!(idx_buf[i], acc0, acc1, acc2, acc3);
-            block4!(idx_buf[i + 1], acc4, acc5, acc6, acc7);
-            i += 2;
+        let mut bits = nnz[0];
+        while (bits & bits.wrapping_sub(1)) != 0 {
+            let i0 = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let i1 = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            block4!(i0, acc0, acc1, acc2, acc3);
+            block4!(i1, acc4, acc5, acc6, acc7);
         }
-        if i < count {
-            block4!(idx_buf[i], acc0, acc1, acc2, acc3);
+        if bits != 0 {
+            let i0 = bits.trailing_zeros() as usize;
+            block4!(i0, acc0, acc1, acc2, acc3);
         }
+
+        let mut bits = nnz[1];
+        while (bits & bits.wrapping_sub(1)) != 0 {
+            let i0 = 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let i1 = 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            block4!(i0, acc0, acc1, acc2, acc3);
+            block4!(i1, acc4, acc5, acc6, acc7);
+        }
+        if bits != 0 {
+            let i0 = 64 + bits.trailing_zeros() as usize;
+            block4!(i0, acc0, acc1, acc2, acc3);
+        }
+
         acc0 = _mm256_add_epi32(acc0, acc4);
         acc1 = _mm256_add_epi32(acc1, acc5);
         acc2 = _mm256_add_epi32(acc2, acc6);
@@ -3693,37 +4154,81 @@ unsafe fn l1_forward_avx512_vnni(weights: &[[i8; HIDDEN_SIZE]; L1_SIZE], bias: &
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn l2_forward_avx2(weights: &[[i16; L2_IN]; L2_SIZE], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+unsafe fn l2_forward_avx2_16(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
     use std::arch::x86_64::*;
     unsafe {
-        // process 4 outputs at once
-        let mut j = 0;
-        while j < L2_SIZE {
-            let mut a0 = _mm256_setzero_si256();
-            let mut a1 = _mm256_setzero_si256();
-            let mut a2 = _mm256_setzero_si256();
-            let mut a3 = _mm256_setzero_si256();
-            let r0 = weights[j].as_ptr();
-            let r1 = weights[j + 1].as_ptr();
-            let r2 = weights[j + 2].as_ptr();
-            let r3 = weights[j + 3].as_ptr();
-            let mut i = 0;
-            while i < L2_IN {
-                let x = _mm256_loadu_si256(input.as_ptr().add(i) as *const __m256i);
-                a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(x, _mm256_loadu_si256(r0.add(i) as *const __m256i)));
-                a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(x, _mm256_loadu_si256(r1.add(i) as *const __m256i)));
-                a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(x, _mm256_loadu_si256(r2.add(i) as *const __m256i)));
-                a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(x, _mm256_loadu_si256(r3.add(i) as *const __m256i)));
-                i += 16;
-            }
-            let ab = _mm256_hadd_epi32(a0, a1);
-            let cd = _mm256_hadd_epi32(a2, a3);
-            let merged = _mm256_hadd_epi32(ab, cd);
-            let sums = _mm_add_epi32(_mm256_castsi256_si128(merged), _mm256_extracti128_si256::<1>(merged));
-            let bias4 = _mm_loadu_si128(bias.as_ptr().add(j) as *const __m128i);
-            _mm_storeu_si128(out.as_mut_ptr().add(j) as *mut __m128i, _mm_add_epi32(sums, bias4));
-            j += 4;
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+
+        let in_ptr = input.as_ptr() as *const i32;
+        let w_ptr = transposed.as_ptr() as *const __m256i;
+        let mut pair = 0usize;
+        while pair < L2_IN / 2 {
+            let x0 = _mm256_set1_epi32(std::ptr::read_unaligned(in_ptr.add(pair)));
+            let x1 = _mm256_set1_epi32(std::ptr::read_unaligned(in_ptr.add(pair + 1)));
+            let w = w_ptr.add(pair * 4);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(x0, _mm256_load_si256(w)));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(x0, _mm256_load_si256(w.add(1))));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(4))));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(5))));
+            pair += 2;
         }
+
+        acc0 = _mm256_add_epi32(acc0, acc2);
+        acc1 = _mm256_add_epi32(acc1, acc3);
+
+        let b0 = _mm256_loadu_si256(bias.as_ptr() as *const __m256i);
+        let b1 = _mm256_loadu_si256(bias.as_ptr().add(8) as *const __m256i);
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, _mm256_add_epi32(acc0, b0));
+        _mm256_storeu_si256(out.as_mut_ptr().add(8) as *mut __m256i, _mm256_add_epi32(acc1, b1));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn l2_forward_avx2_32(transposed: &[[[i16; 16]; 4]; L2_IN / 2], bias: &[i32; L2_SIZE], input: &[i16; L2_IN], out: &mut [i32; L2_SIZE]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+        let mut acc4 = _mm256_setzero_si256();
+        let mut acc5 = _mm256_setzero_si256();
+        let mut acc6 = _mm256_setzero_si256();
+        let mut acc7 = _mm256_setzero_si256();
+
+        let in_ptr = input.as_ptr() as *const i32;
+        let w_ptr = transposed.as_ptr() as *const __m256i;
+        let mut pair = 0usize;
+        while pair < L2_IN / 2 {
+            let x0 = _mm256_set1_epi32(std::ptr::read_unaligned(in_ptr.add(pair)));
+            let x1 = _mm256_set1_epi32(std::ptr::read_unaligned(in_ptr.add(pair + 1)));
+            let w = w_ptr.add(pair * 4);
+            acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(x0, _mm256_load_si256(w)));
+            acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(x0, _mm256_load_si256(w.add(1))));
+            acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(x0, _mm256_load_si256(w.add(2))));
+            acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(x0, _mm256_load_si256(w.add(3))));
+            acc4 = _mm256_add_epi32(acc4, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(4))));
+            acc5 = _mm256_add_epi32(acc5, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(5))));
+            acc6 = _mm256_add_epi32(acc6, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(6))));
+            acc7 = _mm256_add_epi32(acc7, _mm256_madd_epi16(x1, _mm256_load_si256(w.add(7))));
+            pair += 2;
+        }
+
+        acc0 = _mm256_add_epi32(acc0, acc4);
+        acc1 = _mm256_add_epi32(acc1, acc5);
+        acc2 = _mm256_add_epi32(acc2, acc6);
+        acc3 = _mm256_add_epi32(acc3, acc7);
+
+        let b_ptr = bias.as_ptr() as *const __m256i;
+        let o_ptr = out.as_mut_ptr() as *mut __m256i;
+        _mm256_storeu_si256(o_ptr, _mm256_add_epi32(acc0, _mm256_loadu_si256(b_ptr)));
+        _mm256_storeu_si256(o_ptr.add(1), _mm256_add_epi32(acc1, _mm256_loadu_si256(b_ptr.add(1))));
+        _mm256_storeu_si256(o_ptr.add(2), _mm256_add_epi32(acc2, _mm256_loadu_si256(b_ptr.add(2))));
+        _mm256_storeu_si256(o_ptr.add(3), _mm256_add_epi32(acc3, _mm256_loadu_si256(b_ptr.add(3))));
     }
 }
 

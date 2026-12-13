@@ -44,21 +44,15 @@ pub fn extract_moves(from: Square, attacks: Bitboard, list: &mut MoveList, pt: P
 // pext index
 #[inline(always)]
 pub fn pext_index(occ: u64, mask: u64) -> usize {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
     {
-        // safe: bmi2 checked at startup
-        unsafe { pext_u64(occ, mask) as usize }
+        unsafe { std::arch::x86_64::_pext_u64(occ, mask) as usize }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
     {
-        unreachable!("PEXT slider tables are x86_64 only")
+        let _ = (occ, mask);
+        unreachable!("PEXT slider tables are x86_64 bmi2 only")
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "bmi2")]
-unsafe fn pext_u64(occ: u64, mask: u64) -> u64 {
-    std::arch::x86_64::_pext_u64(occ, mask)
 }
 
 // magic bitboard index
@@ -78,8 +72,14 @@ pub fn generate_knight_moves(board: &Board, us: Color, target: Bitboard, list: &
 }
 
 #[inline(always)]
-pub fn generate_bishop_moves(board: &Board, us: Color, target: Bitboard, occ: Bitboard, list: &mut MoveList) {
-    let tables = crate::attacks::slider_tables();
+pub fn generate_bishop_moves(
+    board: &Board,
+    us: Color,
+    target: Bitboard,
+    occ: Bitboard,
+    tables: &crate::attacks::SliderTables,
+    list: &mut MoveList,
+) {
     let mut bishops = board.pieces[Piece::new(us, PieceType::Bishop)];
     while !bishops.is_empty() {
         let from = bishops.pop_lsb();
@@ -89,8 +89,14 @@ pub fn generate_bishop_moves(board: &Board, us: Color, target: Bitboard, occ: Bi
 }
 
 #[inline(always)]
-pub fn generate_rook_moves(board: &Board, us: Color, target: Bitboard, occ: Bitboard, list: &mut MoveList) {
-    let tables = crate::attacks::slider_tables();
+pub fn generate_rook_moves(
+    board: &Board,
+    us: Color,
+    target: Bitboard,
+    occ: Bitboard,
+    tables: &crate::attacks::SliderTables,
+    list: &mut MoveList,
+) {
     let mut rooks = board.pieces[Piece::new(us, PieceType::Rook)];
     while !rooks.is_empty() {
         let from = rooks.pop_lsb();
@@ -100,8 +106,14 @@ pub fn generate_rook_moves(board: &Board, us: Color, target: Bitboard, occ: Bitb
 }
 
 #[inline(always)]
-pub fn generate_queen_moves(board: &Board, us: Color, target: Bitboard, occ: Bitboard, list: &mut MoveList) {
-    let tables = crate::attacks::slider_tables();
+pub fn generate_queen_moves(
+    board: &Board,
+    us: Color,
+    target: Bitboard,
+    occ: Bitboard,
+    tables: &crate::attacks::SliderTables,
+    list: &mut MoveList,
+) {
     let mut queens = board.pieces[Piece::new(us, PieceType::Queen)];
     while !queens.is_empty() {
         let from = queens.pop_lsb();
