@@ -1,4 +1,4 @@
-use crate::board::Board;
+use crate::board::{Board, BoardSnapshot, STARTING_FEN};
 use crate::threadpool::ThreadPool;
 use crate::time::{TimeControl, TimeLimits, TimeManager};
 use crate::tt::DEFAULT_HASH_MB;
@@ -16,13 +16,15 @@ pub fn uci_loop() {
     let mut pending_stop: Option<Arc<AtomicBool>> = None;
     let stdin = io::stdin();
 
-    let (go_tx, go_rx) = mpsc::channel::<(Board, u8, TimeControl, bool, Arc<AtomicBool>)>();
+    let (go_tx, go_rx) = mpsc::channel::<(BoardSnapshot, u8, TimeControl, bool, Arc<AtomicBool>)>();
     let search_pool = Arc::clone(&pool);
 
     let _search_thread = thread::Builder::new()
         .stack_size(64 * 1024 * 1024)
         .spawn(move || {
-            while let Ok((mut search_board, depth, tc, wait_for_stop, thread_release)) = go_rx.recv() {
+            let mut search_board = Board::new();
+            while let Ok((snap, depth, tc, wait_for_stop, thread_release)) = go_rx.recv() {
+                search_board.load_snapshot(&snap);
                 let limits = TimeManager::allocate(&search_board, &tc);
                 let best_move = search_pool.lock().unwrap().start_search(&mut search_board, depth, limits);
 
@@ -67,7 +69,7 @@ pub fn uci_loop() {
                 );
                 println!("option name SyzygyPath type string default <empty>");
                 println!("option name NumaBind type check default false");
-                println!("option name Move Overhead type spin default 15 min 0 max 5000");
+                println!("option name Move Overhead type spin default 10 min 0 max 5000");
                 println!("uciok");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
@@ -118,7 +120,8 @@ pub fn uci_loop() {
             "ucinewgame" => {
                 halt(&stop, &mut pending_stop);
                 pool.lock().unwrap().clear();
-                board = Board::default();
+                board.clear_finny();
+                let _ = board.reset_from_fen(STARTING_FEN);
             }
             "position" => {
                 handle_position(&mut board, &tokens[1..]);
@@ -133,7 +136,7 @@ pub fn uci_loop() {
                     pending_stop = Some(Arc::clone(&release));
                 }
 
-                let _ = go_tx.send((board.clone(), depth, tc, wait_for_stop, release));
+                let _ = go_tx.send((board.snapshot(), depth, tc, wait_for_stop, release));
             }
             "stop" => {
                 halt(&stop, &mut pending_stop);
@@ -314,7 +317,7 @@ fn handle_position(board: &mut Board, tokens: &[&str]) {
 
     let mut move_start = 0;
     if tokens[0] == "startpos" {
-        *board = Board::default();
+        let _ = board.reset_from_fen(STARTING_FEN);
         move_start = 1;
     } else if tokens[0] == "fen" {
         let mut fen_parts = Vec::new();
@@ -325,9 +328,7 @@ fn handle_position(board: &mut Board, tokens: &[&str]) {
             fen_parts.push(t);
         }
         let fen = fen_parts.join(" ");
-        if let Ok(b) = Board::from_fen(&fen) {
-            *board = b;
-        }
+        let _ = board.reset_from_fen(&fen);
         move_start = 1 + fen_parts.len();
     }
 

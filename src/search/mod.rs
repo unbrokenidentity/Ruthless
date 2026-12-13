@@ -107,6 +107,7 @@ pub struct Searcher {
     reduction_stack: [u8; MAX_PLY],
     root_moves: Vec<RootMove>,
     root_best_move_pending: Move,
+    root_best_move_confirmed: Move,
     pub root_best_move: Move,
     pub root_score: i32,
     pub completed_depth: u8,
@@ -157,6 +158,7 @@ impl Searcher {
             reduction_stack: [0; MAX_PLY],
             root_moves: Vec::new(),
             root_best_move_pending: Move::NULL,
+            root_best_move_confirmed: Move::NULL,
             root_best_move: Move::NULL,
             root_score: 0,
             completed_depth: 0,
@@ -221,6 +223,7 @@ impl Searcher {
         self.reduction_stack = [0; MAX_PLY];
         self.root_moves.clear();
         self.root_best_move_pending = Move::NULL;
+        self.root_best_move_confirmed = Move::NULL;
         self.root_best_move = Move::NULL;
         self.root_score = 0;
         self.completed_depth = 0;

@@ -46,6 +46,8 @@ pub struct MovePicker {
     pub last_hist: i32,
     pub last_has_hist: bool,
     pub last_see_threshold: i32,
+    pub last_is_quiet: bool,
+    pub last_is_capture: bool,
     delta_threshold: i32,
     see_threshold: i32,
     skip_quiets: bool,
@@ -78,6 +80,8 @@ impl MovePicker {
             last_hist: 0,
             last_has_hist: false,
             last_see_threshold: 0,
+            last_is_quiet: false,
+            last_is_capture: false,
             delta_threshold: i32::MIN,
             see_threshold: 0,
             skip_quiets: false,
@@ -128,6 +132,8 @@ impl MovePicker {
             std::ptr::addr_of_mut!((*p).last_hist).write(0);
             std::ptr::addr_of_mut!((*p).last_has_hist).write(false);
             std::ptr::addr_of_mut!((*p).last_see_threshold).write(0);
+            std::ptr::addr_of_mut!((*p).last_is_quiet).write(false);
+            std::ptr::addr_of_mut!((*p).last_is_capture).write(false);
             std::ptr::addr_of_mut!((*p).delta_threshold).write(i32::MIN);
             std::ptr::addr_of_mut!((*p).see_threshold).write(0);
             std::ptr::addr_of_mut!((*p).skip_quiets).write(false);
@@ -248,6 +254,8 @@ impl MovePicker {
     ) -> Option<Move> {
         self.last_good_noisy = false;
         self.last_has_hist = false;
+        self.last_is_quiet = false;
+        self.last_is_capture = false;
         loop {
             match self.stage {
                 Stage::TTMove => {
@@ -280,6 +288,9 @@ impl MovePicker {
                             if passed_see {
                                 self.last_see_ge_zero = true;
                                 self.last_see_threshold = req_see;
+                                let is_cap = board.piece_on[m.to()] != Piece::None || m.move_type() == MoveType::EnPassant;
+                                self.last_is_capture = is_cap;
+                                self.last_is_quiet = !is_cap && m.move_type() != MoveType::Promotion;
                                 return Some(m);
                             }
                         }
@@ -337,6 +348,8 @@ impl MovePicker {
                             self.last_see_ge_zero = true;
                             self.last_see_threshold = req_see;
                             self.last_good_noisy = true;
+                            self.last_is_quiet = false;
+                            self.last_is_capture = m.move_type() != MoveType::Promotion || board.piece_on[m.to()] != Piece::None;
                             if !self.qsearch {
                                 self.last_hist = hist;
                                 self.last_has_hist = true;
@@ -362,6 +375,8 @@ impl MovePicker {
                             && self.is_legal_tt(board, k)
                         {
                             self.last_see_ge_zero = true;
+                            self.last_is_quiet = true;
+                            self.last_is_capture = false;
                             return Some(k);
                         }
                     }
@@ -378,6 +393,8 @@ impl MovePicker {
                         && self.is_legal_tt(board, cm)
                     {
                         self.last_see_ge_zero = true;
+                        self.last_is_quiet = true;
+                        self.last_is_capture = false;
                         return Some(cm);
                     }
                 }
@@ -402,6 +419,8 @@ impl MovePicker {
                                 self.last_see_ge_zero = true;
                                 self.last_hist = packed >> 1;
                                 self.last_has_hist = true;
+                                self.last_is_quiet = true;
+                                self.last_is_capture = false;
                                 return Some(m);
                             }
                         }
@@ -415,6 +434,8 @@ impl MovePicker {
                             self.last_see_ge_zero = true;
                             self.last_hist = packed >> 1;
                             self.last_has_hist = true;
+                            self.last_is_quiet = true;
+                            self.last_is_capture = false;
                             return Some(m);
                         }
                     }
@@ -429,6 +450,8 @@ impl MovePicker {
                         self.last_see_ge_zero = false;
                         self.last_hist = hist;
                         self.last_has_hist = true;
+                        self.last_is_quiet = false;
+                        self.last_is_capture = m.move_type() != MoveType::Promotion || board.piece_on[m.to()] != Piece::None;
                         return Some(m);
                     }
                     self.stage = Stage::Done;
@@ -675,7 +698,6 @@ impl MovePicker {
             return;
         }
 
-        // strip already tried special moves before reading history tables
         let mut write = start;
         for read in start..self.moves.count {
             let m = self.moves.get(read);

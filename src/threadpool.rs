@@ -1,4 +1,4 @@
-use crate::board::Board;
+use crate::board::{Board, BoardSnapshot};
 use crate::movegen::generate_legal_moves;
 use crate::numa::bind_thread;
 use crate::search::{MATE_SCORE, Searcher};
@@ -12,7 +12,7 @@ use std::time::Instant;
 
 #[derive(Clone)]
 pub struct SearchParams {
-    pub board: Board,
+    pub board: BoardSnapshot,
     pub depth: u8,
     pub soft_time: Option<u128>,
     pub node_limit: Option<u64>,
@@ -76,7 +76,7 @@ impl ThreadPool {
             handles: Vec::new(),
             stop_signal,
             active_helpers,
-            num_threads: 1, // resized correctly below
+            num_threads: 1,
             clear_pending: false,
             results: Arc::new(Mutex::new(vec![None])),
         };
@@ -87,12 +87,12 @@ impl ThreadPool {
 
     pub fn set_hash(&mut self, mb: usize) {
         let old_threads = self.num_threads;
-        self.set_threads(1); // kill helpers to safely drop old TT
+        self.set_threads(1);
 
         self.tt = Arc::new(TranspositionTable::new(mb));
         self.main_searcher.tt = Arc::clone(&self.tt);
 
-        self.set_threads(old_threads); // respawn and bind to new TT
+        self.set_threads(old_threads);
     }
 
     pub fn set_threads(&mut self, new_num: usize) {
@@ -101,7 +101,6 @@ impl ThreadPool {
             return;
         }
 
-        // send Exit signal to stop existing threads gracefully
         {
             let (lock, cvar) = &*self.shared_state;
             let mut state = lock.lock().unwrap();
@@ -114,7 +113,6 @@ impl ThreadPool {
             let _ = handle.join();
         }
 
-        // clear counter in case armed helpers exited before decrementing
         self.active_helpers.store(0, Ordering::Release);
 
         self.num_threads = target_num;
@@ -123,13 +121,11 @@ impl ThreadPool {
         let results = Arc::new(Mutex::new(vec![None; target_num]));
         self.results = Arc::clone(&results);
 
-        // reset to idle before spawning
         {
             let (lock, _cvar) = &*self.shared_state;
             lock.lock().unwrap().command = Command::Idle;
         }
 
-        // spawn new helpers
         for id in 1..target_num {
             let state_clone = Arc::clone(&self.shared_state);
             let tt_clone = Arc::clone(&self.tt);
@@ -144,11 +140,11 @@ impl ThreadPool {
                 .spawn(move || {
                     bind_thread(id);
                     let mut helper = Searcher::new(tt_clone, stop_clone, id, total_threads, nodes_clone);
+                    let mut helper_board = Board::new();
 
                     let mut last_gen = 0;
                     loop {
                         let mut state = state_clone.0.lock().unwrap();
-                        // wake up only if generation changed and we are no longer idle
                         while state.generation == last_gen || matches!(state.command, Command::Idle) {
                             if matches!(state.command, Command::Exit) {
                                 return;
@@ -164,14 +160,15 @@ impl ThreadPool {
                             Command::Search(params) => {
                                 if params.clear_histories {
                                     helper.clear_histories();
+                                    helper_board.clear_finny();
                                 }
-                                let mut board_clone = params.board;
+                                helper_board.load_snapshot(&params.board);
                                 helper.stop = Arc::clone(&params.stop);
                                 helper.node_limit = params.node_limit;
-                                helper.search_helper(&mut board_clone, params.depth, params.soft_time);
+                                helper.search_helper(&mut helper_board, params.depth, params.soft_time);
 
                                 if helper.completed_depth > 0 && helper.root_best_move != Move::NULL {
-                                    let mut pv = helper.extract_pv(&mut board_clone, helper.completed_depth);
+                                    let mut pv = helper.extract_pv(&mut helper_board, helper.completed_depth);
                                     if pv.first() != Some(&helper.root_best_move) {
                                         pv.clear();
                                         pv.push(helper.root_best_move);
@@ -190,7 +187,8 @@ impl ThreadPool {
                             Command::Idle => unreachable!(),
                         }
                     }
-                }).expect("failed to spawn helper thread");
+                })
+                .expect("failed to spawn helper thread");
 
             self.handles.push(handle);
         }
@@ -209,7 +207,6 @@ impl ThreadPool {
     }
 
     pub fn start_search(&mut self, board: &mut Board, depth: u8, limits: TimeLimits) -> Move {
-        // wait for helpers from prev search
         while self.active_helpers.load(Ordering::Acquire) != 0 {
             std::thread::yield_now();
         }
@@ -242,10 +239,9 @@ impl ThreadPool {
         let clear_histories = self.clear_pending;
         self.clear_pending = false;
 
-        // arm helper counter before waking them up
         if self.num_threads > 1 {
             let params = SearchParams {
-                board: board.clone(),
+                board: board.snapshot(),
                 depth,
                 soft_time: limits.soft_limit,
                 node_limit: limits.node_limit,
@@ -266,17 +262,14 @@ impl ThreadPool {
 
         self.stop_signal.store(true, Ordering::Relaxed);
 
-        // single-threaded: skip helper bookkeeping
         if self.num_threads == 1 {
             return best_move;
         }
 
-        // wait for helpers to publish results
         while self.active_helpers.load(Ordering::Acquire) != 0 {
             std::thread::yield_now();
         }
 
-        // put helpers back to sleep
         if self.num_threads > 1 {
             let (lock, cvar) = &*self.shared_state;
             let mut state = lock.lock().unwrap();
@@ -341,7 +334,6 @@ impl ThreadPool {
             return best.clone();
         }
 
-        // vote for best move across threads
         let min_score = candidates.iter().map(|result| result.score).min().unwrap();
         let mut votes: Vec<(Move, i64)> = Vec::with_capacity(candidates.len());
 
@@ -433,7 +425,6 @@ mod tests {
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // drop lock before joining workers
         {
             let (lock, cvar) = &*self.shared_state;
             let mut state = lock.lock().unwrap();

@@ -42,6 +42,27 @@ pub struct UndoState {
     pub non_pawn_material: i32,
 }
 
+#[derive(Clone)]
+pub struct BoardSnapshot {
+    pub pieces: [Bitboard; PIECE_NB],
+    pub occupied_co: [Bitboard; COLOR_NB],
+    pub occupied: Bitboard,
+    pub piece_on: [Piece; SQUARE_NB],
+    pub side_to_move: Color,
+    pub castling_rights: u8,
+    pub ep_square: Square,
+    pub halfmove_clock: u8,
+    pub fullmove_number: u16,
+    pub hash: u64,
+    pub tt_hash: u64,
+    pub pawn_hash: u64,
+    pub non_pawn_hash: [u64; 2],
+    pub non_pawn_material: i32,
+    pub history: [u64; 1024],
+    pub hist_len: usize,
+    pub root_ply: usize,
+}
+
 #[derive(Copy, Clone)]
 struct AccMeta {
     delta: FeatureDelta,
@@ -179,6 +200,60 @@ impl Board {
             finny: HugeBox::zeroed(),
             acc_depth: 0,
             has_phase_buckets: crate::nnue::network().has_phase_buckets,
+        }
+    }
+
+    pub fn snapshot(&self) -> BoardSnapshot {
+        BoardSnapshot {
+            pieces: self.pieces,
+            occupied_co: self.occupied_co,
+            occupied: self.occupied,
+            piece_on: self.piece_on,
+            side_to_move: self.side_to_move,
+            castling_rights: self.castling_rights,
+            ep_square: self.ep_square,
+            halfmove_clock: self.halfmove_clock,
+            fullmove_number: self.fullmove_number,
+            hash: self.hash,
+            tt_hash: self.tt_hash,
+            pawn_hash: self.pawn_hash,
+            non_pawn_hash: self.non_pawn_hash,
+            non_pawn_material: self.non_pawn_material,
+            history: self.history,
+            hist_len: self.hist_len,
+            root_ply: self.root_ply,
+        }
+    }
+
+    pub fn load_snapshot(&mut self, snap: &BoardSnapshot) {
+        self.pieces = snap.pieces;
+        self.occupied_co = snap.occupied_co;
+        self.occupied = snap.occupied;
+        self.piece_on = snap.piece_on;
+        self.side_to_move = snap.side_to_move;
+        self.castling_rights = snap.castling_rights;
+        self.ep_square = snap.ep_square;
+        self.halfmove_clock = snap.halfmove_clock;
+        self.fullmove_number = snap.fullmove_number;
+        self.hash = snap.hash;
+        self.tt_hash = snap.tt_hash;
+        self.pawn_hash = snap.pawn_hash;
+        self.non_pawn_hash = snap.non_pawn_hash;
+        self.non_pawn_material = snap.non_pawn_material;
+        let hist_len = snap.hist_len.min(self.history.len());
+        self.history[..hist_len].copy_from_slice(&snap.history[..hist_len]);
+        self.hist_len = hist_len;
+        self.root_ply = snap.root_ply;
+        self.reset_accumulator_stack();
+    }
+
+    pub fn clear_finny(&mut self) {
+        for side in &mut *self.finny {
+            for bucket in side.iter_mut() {
+                for entry in bucket.iter_mut() {
+                    entry.initialized = false;
+                }
+            }
         }
     }
 

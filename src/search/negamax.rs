@@ -19,6 +19,7 @@ impl Searcher {
         self.completed_depth = 0;
         self.seldepth = 0;
         self.root_best_move_pending = Move::NULL;
+        self.root_best_move_confirmed = Move::NULL;
 
         let legal_moves = generate_legal_moves(board);
         if legal_moves.count == 0 {
@@ -64,6 +65,8 @@ impl Searcher {
         board.ensure_threats_ready();
 
         for depth in 1..=max_depth {
+            self.root_best_move_pending = Move::NULL;
+            self.root_best_move_confirmed = Move::NULL;
             for root_move in &mut self.root_moves {
                 root_move.nodes = 0;
             }
@@ -111,6 +114,10 @@ impl Searcher {
             }
 
             if self.stopped {
+                if depth >= 2 && self.root_best_move_confirmed != Move::NULL {
+                    best_move = self.root_best_move_confirmed;
+                    self.root_best_move = best_move;
+                }
                 break;
             }
 
@@ -243,6 +250,7 @@ impl Searcher {
             }
 
             self.root_best_move_pending = Move::NULL;
+            self.root_best_move_confirmed = Move::NULL;
 
             if depth >= 4 {
                 let mut full_window = false;
@@ -288,6 +296,9 @@ impl Searcher {
             }
 
             if self.stopped {
+                if depth >= 2 && self.root_best_move_confirmed != Move::NULL {
+                    self.root_best_move = self.root_best_move_confirmed;
+                }
                 break;
             }
 
@@ -357,6 +368,92 @@ impl Searcher {
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    fn try_probcut(
+        &mut self,
+        board: &mut Board,
+        depth: u8,
+        ply: u8,
+        probcut_beta: i32,
+        cut_node: bool,
+        in_check: bool,
+        tt_move: Move,
+        static_eval: i32,
+        raw_eval_to_store: i16,
+    ) -> Option<i32> {
+        let mut probcut_picker_buf = std::mem::MaybeUninit::<MovePicker>::uninit();
+        let probcut_picker = MovePicker::init_qsearch_in_place(&mut probcut_picker_buf, tt_move, in_check);
+        let discovered_candidates = board.discovered_check_candidates();
+        let their_king = board.king_square(!board.side_to_move);
+
+        while let Some(m) = probcut_picker.next(
+            board,
+            &self.history,
+            &self.pawn_history,
+            &self.conthist,
+            &self.noisy_history,
+            ply,
+            &self.played_pieces,
+            &self.played_moves,
+        ) {
+            let threshold = probcut_beta - static_eval;
+            if (threshold > 0 || m == tt_move) && !see(board, m, threshold) {
+                continue;
+            }
+
+            if (ply as usize) < MAX_PLY {
+                self.played_moves[ply as usize] = m;
+                self.played_pieces[ply as usize] = board.piece_on[m.from()];
+                let is_cap = probcut_picker.last_is_capture;
+                self.prev_is_capture[ply as usize] = is_cap;
+                self.prev_victim[ply as usize] = if is_cap { noisy_victim_index(board, m) as u8 } else { 0 };
+                let pt = probcut_picker.pawn_threats(board);
+                self.played_threat_state[ply as usize] = ((pt.contains(m.from()) as u8) << 1) | (pt.contains(m.to()) as u8);
+            }
+
+            let direct_check = probcut_picker.gives_check(board, m);
+            let undo = board.make_move(m);
+            self.tt.prefetch(board.tt_hash);
+            let probcut_check = gives_check_after_move(board, m, direct_check, discovered_candidates, their_king);
+            let mut score = -self.quiescence(board, -probcut_beta, -probcut_beta + 1, ply + 1, 0, probcut_check);
+
+            if score >= probcut_beta {
+                score = -self.negamax(
+                    board,
+                    depth - 4,
+                    ply + 1,
+                    -probcut_beta,
+                    -probcut_beta + 1,
+                    false,
+                    Move::NULL,
+                    !cut_node,
+                    probcut_check,
+                );
+            }
+
+            board.undo_move(m, undo);
+
+            if self.stopped {
+                return Some(0);
+            }
+
+            if score >= probcut_beta {
+                self.tt.store(
+                    board.tt_hash,
+                    score_to_tt(score, ply),
+                    depth - 3,
+                    TTFlag::LowerBound,
+                    m,
+                    raw_eval_to_store,
+                    false,
+                );
+                return Some(score);
+            }
+        }
+
+        None
     }
 
     pub(super) fn negamax(
@@ -566,7 +663,6 @@ impl Searcher {
             }
         }
 
-        // avoid reducing pv nodes at depth 2 to preserve horizon tactics
         if excluded_move == Move::NULL && tt_move == Move::NULL && ((cut_node && depth >= 3) || (is_pv && depth >= 4)) {
             depth -= 1;
         }
@@ -648,74 +744,10 @@ impl Searcher {
             let can_probcut = !has_tt || tt_depth < depth - 3 || tt_score >= probcut_beta || tt_flag == TTFlag::LowerBound;
 
             if can_probcut {
-                let mut probcut_picker_buf = std::mem::MaybeUninit::<MovePicker>::uninit();
-                let probcut_picker = MovePicker::init_qsearch_in_place(&mut probcut_picker_buf, tt_move, in_check);
-                let discovered_candidates = board.discovered_check_candidates();
-                let their_king = board.king_square(!board.side_to_move);
-
-                while let Some(m) = probcut_picker.next(
-                    board,
-                    &self.history,
-                    &self.pawn_history,
-                    &self.conthist,
-                    &self.noisy_history,
-                    ply,
-                    &self.played_pieces,
-                    &self.played_moves,
-                ) {
-                    let threshold = probcut_beta - static_eval;
-                    if (threshold > 0 || m == tt_move) && !see(board, m, threshold) {
-                        continue;
-                    }
-
-                    if (ply as usize) < MAX_PLY {
-                        self.played_moves[ply as usize] = m;
-                        self.played_pieces[ply as usize] = board.piece_on[m.from()];
-                        let is_cap = board.piece_on[m.to()] != Piece::None || m.move_type() == MoveType::EnPassant;
-                        self.prev_is_capture[ply as usize] = is_cap;
-                        self.prev_victim[ply as usize] = if is_cap { noisy_victim_index(board, m) as u8 } else { 0 };
-                        let pt = probcut_picker.pawn_threats(board);
-                        self.played_threat_state[ply as usize] = ((pt.contains(m.from()) as u8) << 1) | (pt.contains(m.to()) as u8);
-                    }
-
-                    let direct_check = probcut_picker.gives_check(board, m);
-                    let undo = board.make_move(m);
-                    self.tt.prefetch(board.tt_hash);
-                    let probcut_check = gives_check_after_move(board, m, direct_check, discovered_candidates, their_king);
-                    let mut score = -self.quiescence(board, -probcut_beta, -probcut_beta + 1, ply + 1, 0, probcut_check);
-
-                    if score >= probcut_beta {
-                        score = -self.negamax(
-                            board,
-                            depth - 4,
-                            ply + 1,
-                            -probcut_beta,
-                            -probcut_beta + 1,
-                            false,
-                            Move::NULL,
-                            !cut_node,
-                            probcut_check,
-                        );
-                    }
-
-                    board.undo_move(m, undo);
-
-                    if self.stopped {
-                        return 0;
-                    }
-
-                    if score >= probcut_beta {
-                        self.tt.store(
-                            board.tt_hash,
-                            score_to_tt(score, ply),
-                            depth - 3,
-                            TTFlag::LowerBound,
-                            m,
-                            raw_eval_to_store,
-                            false,
-                        );
-                        return score;
-                    }
+                if let Some(score) =
+                    self.try_probcut(board, depth, ply, probcut_beta, cut_node, in_check, tt_move, static_eval, raw_eval_to_store)
+                {
+                    return score;
                 }
             }
         }
@@ -815,8 +847,8 @@ impl Searcher {
                 continue;
             }
 
-            let is_capture = board.piece_on[m.to()] != Piece::None || m.move_type() == MoveType::EnPassant;
-            let is_quiet = !is_capture && m.move_type() != MoveType::Promotion;
+            let is_capture = picker.last_is_capture;
+            let is_quiet = picker.last_is_quiet;
             let hist = if moves_searched == 0 {
                 0
             } else if picker.last_has_hist {
@@ -1041,6 +1073,9 @@ impl Searcher {
             if score > alpha {
                 alpha = score;
                 best_move = m;
+                if ply == 0 && !self.stopped {
+                    self.root_best_move_confirmed = m;
+                }
             }
 
             if alpha >= beta {
@@ -1049,6 +1084,17 @@ impl Searcher {
                 let n_slice = unsafe { std::slice::from_raw_parts(noisy_moves.as_ptr().cast::<Move>(), noisy_count) };
                 self.update_cutoff_histories(board, ply, depth, m, is_quiet, prev_move, pawn_threats, q_slice, n_slice);
                 break;
+            }
+
+            if !is_pv
+                && !in_check
+                && best_score > -MATE_SCORE + 100
+                && (moves_searched >= lmp_threshold
+                    || (depth <= 6
+                        && alpha.abs() < MATE_SCORE - 100
+                        && eval + self.futility_base + self.futility_margin * (depth as i32) <= alpha))
+            {
+                picker.skip_quiets();
             }
         }
 
