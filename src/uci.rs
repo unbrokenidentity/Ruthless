@@ -1,8 +1,8 @@
 use crate::board::Board;
-use crate::movegen::generate_legal_moves;
 use crate::threadpool::ThreadPool;
 use crate::time::{TimeControl, TimeLimits, TimeManager};
 use crate::tt::DEFAULT_HASH_MB;
+use crate::types::{Move, MoveType, PieceType, Square};
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -96,13 +96,13 @@ pub fn uci_loop() {
                     if piece != crate::types::Piece::None {
                         white_features.push(crate::nnue::feature_index_side(
                             piece,
-                            crate::types::Square::new(sq),
+                            Square::new(sq),
                             w_ksq,
                             crate::types::Color::White,
                         ));
                         black_features.push(crate::nnue::feature_index_side(
                             piece,
-                            crate::types::Square::new(sq),
+                            Square::new(sq),
                             b_ksq,
                             crate::types::Color::Black,
                         ));
@@ -264,6 +264,49 @@ fn handle_setoption(tokens: &[&str], pool: &mut ThreadPool) {
     }
 }
 
+fn parse_uci_move(board: &Board, s: &str) -> Option<Move> {
+    let b = s.as_bytes();
+    if b.len() != 4 && b.len() != 5 {
+        return None;
+    }
+    let f0 = b[0].to_ascii_lowercase().wrapping_sub(b'a');
+    let r0 = b[1].wrapping_sub(b'1');
+    let f1 = b[2].to_ascii_lowercase().wrapping_sub(b'a');
+    let r1 = b[3].wrapping_sub(b'1');
+    if f0 >= 8 || r0 >= 8 || f1 >= 8 || r1 >= 8 {
+        return None;
+    }
+
+    let from = Square::from_coords(f0, r0);
+    let to = Square::from_coords(f1, r1);
+    let m = if b.len() == 5 {
+        let promo = match b[4].to_ascii_lowercase() {
+            b'n' => PieceType::Knight,
+            b'b' => PieceType::Bishop,
+            b'r' => PieceType::Rook,
+            b'q' => PieceType::Queen,
+            _ => return None,
+        };
+        Move::new(from, to, promo, MoveType::Promotion)
+    } else {
+        let pt = board.piece_on[from].piece_type();
+        let mt = if pt == PieceType::King && ((from as i8) - (to as i8)).abs() == 2 {
+            MoveType::Castling
+        } else if pt == PieceType::Pawn && to == board.ep_square {
+            MoveType::EnPassant
+        } else {
+            MoveType::Normal
+        };
+        Move::new(from, to, PieceType::None, mt)
+    };
+
+    if board.is_pseudo_legal(m) && board.is_legal(m) {
+        Some(m)
+    } else {
+        None
+    }
+}
+
 fn handle_position(board: &mut Board, tokens: &[&str]) {
     if tokens.is_empty() {
         return;
@@ -290,14 +333,9 @@ fn handle_position(board: &mut Board, tokens: &[&str]) {
 
     if move_start < tokens.len() && tokens[move_start] == "moves" {
         for &m_str in &tokens[move_start + 1..] {
-            let moves = generate_legal_moves(board);
-            let m_lower = m_str.to_ascii_lowercase();
-            for &m in moves.as_slice() {
-                if m.to_string() == m_lower {
-                    board.make_move(m);
-                    board.reset_accumulator_stack();
-                    break;
-                }
+            if let Some(m) = parse_uci_move(board, m_str) {
+                board.make_move(m);
+                board.reset_accumulator_stack();
             }
         }
     }
@@ -323,7 +361,6 @@ fn parse_go(tokens: &[&str]) -> (u8, TimeControl, bool) {
             }
             "depth" => {
                 if let Some(val) = tokens.get(i + 1).and_then(|s| s.parse::<u8>().ok()) {
-                    // clamp depth to MAX_PLY
                     depth = val.min(crate::search::MAX_PLY as u8);
                 }
                 i += 1;
@@ -388,6 +425,7 @@ fn run_bench(pool: &mut ThreadPool) {
         "8/3k4/3b3p/R1p1p2P/p1Pr4/P2P1r2/2K1R3/4B3 b - - 4 75",
     ];
 
+    pool.clear();
     let mut total_nodes = 0;
     let start = std::time::Instant::now();
 
@@ -413,4 +451,29 @@ fn run_bench(pool: &mut ThreadPool) {
 
     println!();
     println!("Bench: {total_nodes} nodes {nps} nps");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uci_move_handles_special_moves() {
+        let mut board = Board::default();
+        handle_position(&mut board, &["startpos", "moves", "e2e4", "e7e5", "g1f3", "b8c6"]);
+        assert!(parse_uci_move(&board, "f1b5").is_some());
+        assert!(parse_uci_move(&board, "e2e9").is_none());
+
+        let castle = Board::from_fen("4k3/8/8/8/8/8/8/R3K2R w KQ - 0 1").unwrap();
+        assert_eq!(parse_uci_move(&castle, "e1g1").unwrap().move_type(), MoveType::Castling);
+        assert_eq!(parse_uci_move(&castle, "e1c1").unwrap().move_type(), MoveType::Castling);
+
+        let ep = Board::from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1").unwrap();
+        assert_eq!(parse_uci_move(&ep, "e5d6").unwrap().move_type(), MoveType::EnPassant);
+
+        let promo = Board::from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let q = parse_uci_move(&promo, "a7a8q").unwrap();
+        assert_eq!(q.move_type(), MoveType::Promotion);
+        assert_eq!(q.promo_type(), PieceType::Queen);
+    }
 }
