@@ -779,6 +779,9 @@ impl MovePicker {
 
     #[inline(always)]
     fn is_pseudo_legal_quiet(&self, board: &Board, m: Move) -> bool {
-        m.move_type() != MoveType::EnPassant && board.piece_on[m.to()] == Piece::None && board.is_pseudo_legal(m)
+        m.move_type() != MoveType::EnPassant
+            && m.move_type() != MoveType::Promotion
+            && board.piece_on[m.to()] == Piece::None
+            && board.is_pseudo_legal(m)
     }
 }

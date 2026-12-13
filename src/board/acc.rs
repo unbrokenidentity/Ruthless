@@ -4,7 +4,7 @@ use crate::nnue::{Accumulator, FeatureBases, ThreatAccumulator};
 use crate::types::{Color, Move, MoveType, Piece, PieceType, Square};
 
 // above this many pending non null moves a full threat refresh is cheaper
-const THREAT_INCREMENTAL_LIMIT: usize = 12;
+const THREAT_INCREMENTAL_LIMIT: usize = 4;
 
 impl Board {
     pub fn reset_accumulator_stack(&mut self) {
@@ -296,7 +296,7 @@ impl Board {
                     self.threat_meta[dst_idx].threat_base[side] = src_base[side];
                 } else {
                     let (left, right) = self.threat_vals.split_at_mut(dst_idx);
-                    if side == 0 && need_inc[1] && (!subs[1].is_empty() || !adds[1].is_empty()) {
+                    if side == 0 && need_inc[1] && subs[0].as_slice().len() + adds[0].as_slice().len() <= 8 && (!subs[1].is_empty() || !adds[1].is_empty()) {
                         crate::nnue::prefetch_threat_delta(weights, subs[1].as_slice(), adds[1].as_slice());
                     }
                     right[0].apply_lists_from(&left[src_base[side]], side, weights, subs[side].as_slice(), adds[side].as_slice());
@@ -383,7 +383,7 @@ impl Board {
                     self.threat_meta[dst_idx].threat_base[side] = src_base[side];
                 } else {
                     let (left, right) = self.threat_vals.split_at_mut(dst_idx);
-                    if side == 0 && need_inc[1] && (!subs[1].is_empty() || !adds[1].is_empty()) {
+                    if side == 0 && need_inc[1] && subs[0].as_slice().len() + adds[0].as_slice().len() <= 8 && (!subs[1].is_empty() || !adds[1].is_empty()) {
                         crate::nnue::prefetch_threat_delta(weights, subs[1].as_slice(), adds[1].as_slice());
                     }
                     right[0].apply_lists_from(&left[src_base[side]], side, weights, subs[side].as_slice(), adds[side].as_slice());

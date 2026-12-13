@@ -26,11 +26,6 @@ impl Searcher {
             return evaluate(board);
         }
 
-        if qply >= 16 && !in_check {
-            let raw = self.raw_eval(board);
-            return self.corrected_eval(board, ply, raw);
-        }
-
         let mut tt_move = Move::NULL;
         let mut tt_raw_eval = crate::tt::RAW_EVAL_NONE;
         let is_pv = beta - alpha > 1;
@@ -50,6 +45,16 @@ impl Searcher {
             }
         }
 
+        if qply >= 16 && !in_check {
+            let raw = if tt_raw_eval != crate::tt::RAW_EVAL_NONE {
+                tt_raw_eval as i32
+            } else {
+                self.prefetch_corr(board);
+                evaluate(board)
+            };
+            return self.corrected_eval(board, ply, raw);
+        }
+
         self.nodes += 1;
         if ply > self.seldepth {
             self.seldepth = ply;
@@ -62,6 +67,7 @@ impl Searcher {
             raw_eval = if tt_raw_eval != crate::tt::RAW_EVAL_NONE {
                 tt_raw_eval as i32
             } else {
+                self.prefetch_corr(board);
                 evaluate(board)
             };
             stand_pat = self.corrected_eval(board, ply, raw_eval);
@@ -137,6 +143,21 @@ impl Searcher {
                 }
 
                 let m = moves.get(i);
+                let is_noisy = board.piece_on[m.to()] != Piece::None
+                    || m.move_type() == MoveType::EnPassant
+                    || m.move_type() == MoveType::Promotion;
+
+                if qply >= 24 && !is_noisy && best_score > -MATE_SCORE + 100 {
+                    continue;
+                }
+
+                let cs = check_squares.get_or_insert_with(|| board.check_squares());
+                let direct_check = board.gives_check_with(m, cs);
+
+                if qply >= 6 && best_score > -MATE_SCORE + 100 && !is_noisy && !direct_check && m != tt_move {
+                    continue;
+                }
+
                 if (ply as usize) < MAX_PLY {
                     self.played_moves[ply as usize] = m;
                     self.played_pieces[ply as usize] = board.piece_on[m.from()];
@@ -145,8 +166,6 @@ impl Searcher {
                     self.prev_victim[ply as usize] = if is_cap { noisy_victim_index(board, m) as u8 } else { 0 };
                 }
 
-                let cs = check_squares.get_or_insert_with(|| board.check_squares());
-                let direct_check = board.gives_check_with(m, cs);
                 let f = m.from();
                 let may_discover = !direct_check
                     && m.move_type() != MoveType::EnPassant
@@ -195,7 +214,6 @@ impl Searcher {
             return best_score;
         }
 
-        // node level delta pruning when no promotions exist and no capture can reach alpha
         let them = !board.side_to_move;
         let promo_rank = if board.side_to_move == Color::White {
             0x00FF_0000_0000_0000u64

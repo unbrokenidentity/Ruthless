@@ -19,7 +19,6 @@ pub const INFINITY: i32 = 32_500;
 pub const MATE_SCORE: i32 = 32_000;
 pub const MAX_PLY: usize = 128;
 pub const CORR_ENTRIES: usize = 16384;
-pub const CORR_BUCKETS: usize = 8;
 
 const MATE_WINDOW: i32 = MATE_SCORE - MAX_PLY as i32;
 const EVAL_SENTINEL: i32 = i32::MIN;
@@ -95,8 +94,8 @@ pub struct Searcher {
     noisy_history: HugeBox<[[[[i16; 2]; 6]; 64]; 12]>,
     counter_moves: [[Move; 64]; 64],
     conthist: HugeBox<ContHist>,
-    pawn_corr: HugeBox<[[[i16; CORR_ENTRIES]; 2]; CORR_BUCKETS]>,
-    non_pawn_corr: HugeBox<[[[[i16; CORR_ENTRIES]; 2]; 2]; CORR_BUCKETS]>,
+    pawn_corr: HugeBox<[[i16; CORR_ENTRIES]; 2]>,
+    non_pawn_corr: HugeBox<[[[i16; CORR_ENTRIES]; 2]; 2]>,
     cont_corr: HugeBox<[[[[i16; 64]; 6]; 64]; 12]>,
     played_moves: [Move; MAX_PLY],
     played_pieces: [Piece; MAX_PLY],
@@ -105,6 +104,8 @@ pub struct Searcher {
     played_threat_state: [u8; MAX_PLY],
     eval_stack: [i32; MAX_PLY],
     reduction_stack: [u8; MAX_PLY],
+    double_ext_stack: [u8; MAX_PLY],
+    nmp_min_ply: u8,
     root_moves: Vec<RootMove>,
     root_best_move_pending: Move,
     root_best_move_confirmed: Move,
@@ -156,6 +157,8 @@ impl Searcher {
             played_threat_state: [0; MAX_PLY],
             eval_stack: [0; MAX_PLY],
             reduction_stack: [0; MAX_PLY],
+            double_ext_stack: [0; MAX_PLY],
+            nmp_min_ply: 0,
             root_moves: Vec::new(),
             root_best_move_pending: Move::NULL,
             root_best_move_confirmed: Move::NULL,
@@ -174,6 +177,7 @@ impl Searcher {
         self.lmr_table[depth.min(63) * 64 + move_count.min(63)]
     }
 
+    #[allow(dead_code)]
     #[inline(always)]
     pub(super) fn lmr(&self, depth: usize, move_count: usize) -> i32 {
         self.lmr_raw(depth, move_count) >> 10
@@ -221,6 +225,8 @@ impl Searcher {
         self.played_threat_state = [0; MAX_PLY];
         self.eval_stack = [0; MAX_PLY];
         self.reduction_stack = [0; MAX_PLY];
+        self.double_ext_stack = [0; MAX_PLY];
+        self.nmp_min_ply = 0;
         self.root_moves.clear();
         self.root_best_move_pending = Move::NULL;
         self.root_best_move_confirmed = Move::NULL;

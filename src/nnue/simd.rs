@@ -76,6 +76,7 @@ pub(super) fn has_avx_vnni() -> bool {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
 #[inline(always)]
 unsafe fn prefetch_stride_128(ptr: *const i8, count: usize) {
     use std::arch::x86_64::*;
@@ -83,6 +84,19 @@ unsafe fn prefetch_stride_128(ptr: *const i8, count: usize) {
         let mut i = 0;
         while i < count {
             _mm_prefetch(ptr.add(i * 128), _MM_HINT_T0);
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn prefetch_lines(ptr: *const i8, lines: usize) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut i = 0;
+        while i < lines {
+            _mm_prefetch(ptr.add(i * 64), _MM_HINT_T0);
             i += 1;
         }
     }
@@ -229,7 +243,9 @@ pub unsafe fn prefetch_psq_list(net: &'static Network, list: &[u16]) {
     unsafe {
         for &idx in list {
             let chunk = net.feature_weights.as_ptr().add(idx as usize) as *const i8;
-            _mm_prefetch(chunk, _MM_HINT_T0);
+            for line in (0..(HIDDEN_SIZE * 2)).step_by(128) {
+                _mm_prefetch(chunk.add(line), _MM_HINT_T0);
+            }
         }
     }
 }
@@ -238,22 +254,21 @@ pub unsafe fn prefetch_psq_list(net: &'static Network, list: &[u16]) {
 pub fn prefetch_threat_delta(weights: &ThreatWeights, subs: &[u16], adds: &[u16]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
-        use std::arch::x86_64::*;
         unsafe {
             let rows = weights.rows.as_ptr();
-            let mut rem = 4usize;
+            let mut rem = 3usize;
             for &idx in subs {
                 if rem == 0 {
                     return;
                 }
-                _mm_prefetch(rows.add(idx as usize * HIDDEN_SIZE), _MM_HINT_T0);
+                prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE), 3);
                 rem -= 1;
             }
             for &idx in adds {
                 if rem == 0 {
                     return;
                 }
-                _mm_prefetch(rows.add(idx as usize * HIDDEN_SIZE), _MM_HINT_T0);
+                prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE), 3);
                 rem -= 1;
             }
         }
@@ -515,7 +530,7 @@ unsafe fn apply_psq_chunk_12(
         let rows = net.feature_weights.as_ptr() as *const i16;
         for (n, &idx) in subs.iter().enumerate() {
             if n + PREFETCH_AHEAD < subs.len() {
-                prefetch_stride_128(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 3);
+                prefetch_lines(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 6);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_sub_epi16(a0, _mm256_load_si256(r));
@@ -533,7 +548,7 @@ unsafe fn apply_psq_chunk_12(
         }
         for (n, &idx) in adds.iter().enumerate() {
             if n + PREFETCH_AHEAD < adds.len() {
-                prefetch_stride_128(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 3);
+                prefetch_lines(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 6);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_add_epi16(a0, _mm256_load_si256(r));
@@ -599,7 +614,7 @@ unsafe fn apply_psq_chunk_8(vals: &mut [i16; HIDDEN_SIZE], dst: &mut [i16; HIDDE
         let rows = net.feature_weights.as_ptr() as *const i16;
         for (n, &idx) in subs.iter().enumerate() {
             if n + PREFETCH_AHEAD < subs.len() {
-                prefetch_stride_128(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 2);
+                prefetch_lines(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 4);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_sub_epi16(a0, _mm256_load_si256(r));
@@ -613,7 +628,7 @@ unsafe fn apply_psq_chunk_8(vals: &mut [i16; HIDDEN_SIZE], dst: &mut [i16; HIDDE
         }
         for (n, &idx) in adds.iter().enumerate() {
             if n + PREFETCH_AHEAD < adds.len() {
-                prefetch_stride_128(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 2);
+                prefetch_lines(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base) as *const i8, 4);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base) as *const __m256i;
             a0 = _mm256_add_epi16(a0, _mm256_load_si256(r));
@@ -687,9 +702,12 @@ unsafe fn apply_threat_chunk_12(
 
         const PREFETCH_AHEAD: usize = 3;
         let rows = weights.rows.as_ptr();
+        for &idx in subs.iter().take(PREFETCH_AHEAD) {
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE + base), 3);
+        }
         for (n, &idx) in subs.iter().enumerate() {
             if n + PREFETCH_AHEAD < subs.len() {
-                prefetch_stride_128(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 2);
+                prefetch_lines(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 3);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -705,9 +723,12 @@ unsafe fn apply_threat_chunk_12(
             a10 = _mm256_sub_epi16(a10, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(160) as *const __m128i)));
             a11 = _mm256_sub_epi16(a11, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(176) as *const __m128i)));
         }
+        for &idx in adds.iter().take(PREFETCH_AHEAD) {
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE + base), 3);
+        }
         for (n, &idx) in adds.iter().enumerate() {
             if n + PREFETCH_AHEAD < adds.len() {
-                prefetch_stride_128(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 2);
+                prefetch_lines(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 3);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -758,9 +779,12 @@ unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_
 
         const PREFETCH_AHEAD: usize = 3;
         let rows = weights.rows.as_ptr();
+        for &idx in subs.iter().take(PREFETCH_AHEAD) {
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE + base), 2);
+        }
         for (n, &idx) in subs.iter().enumerate() {
             if n + PREFETCH_AHEAD < subs.len() {
-                _mm_prefetch(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), _MM_HINT_T0);
+                prefetch_lines(rows.add(subs[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 2);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_sub_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -772,9 +796,12 @@ unsafe fn apply_threat_chunk_8(dst: &mut [i16; HIDDEN_SIZE], src: &[i16; HIDDEN_
             a6 = _mm256_sub_epi16(a6, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(96) as *const __m128i)));
             a7 = _mm256_sub_epi16(a7, _mm256_cvtepi8_epi16(_mm_load_si128(r.add(112) as *const __m128i)));
         }
+        for &idx in adds.iter().take(PREFETCH_AHEAD) {
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE + base), 2);
+        }
         for (n, &idx) in adds.iter().enumerate() {
             if n + PREFETCH_AHEAD < adds.len() {
-                _mm_prefetch(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), _MM_HINT_T0);
+                prefetch_lines(rows.add(adds[n + PREFETCH_AHEAD] as usize * HIDDEN_SIZE + base), 2);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + base);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -819,7 +846,7 @@ unsafe fn apply_threat_rows_avx2(acc: &mut [i16; HIDDEN_SIZE], weights: &ThreatW
     unsafe {
         for (n, &index) in list.iter().enumerate() {
             if let Some(&ahead) = list.get(n + PREFETCH_AHEAD) {
-                prefetch_stride_128(weights.rows.as_ptr().add(ahead as usize * HIDDEN_SIZE), 4);
+                prefetch_lines(weights.rows.as_ptr().add(ahead as usize * HIDDEN_SIZE), 8);
             }
             let row = weights.rows.as_ptr().add(index as usize * HIDDEN_SIZE);
             let mut i = 0;
@@ -845,7 +872,7 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
         let main_end = len.saturating_sub(3);
 
         for &idx in list.iter().take(3) {
-            prefetch_stride_128(rows.add(idx as usize * HIDDEN_SIZE), 2);
+            prefetch_lines(rows.add(idx as usize * HIDDEN_SIZE), 3);
         }
 
         let mut a0 = _mm256_setzero_si256();
@@ -863,7 +890,7 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
 
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                prefetch_stride_128(rows.add(list[n + 3] as usize * HIDDEN_SIZE), 2);
+                prefetch_lines(rows.add(list[n + 3] as usize * HIDDEN_SIZE), 3);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -909,7 +936,7 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
 
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                prefetch_stride_128(rows.add(list[n + 3] as usize * HIDDEN_SIZE + 192), 2);
+                prefetch_lines(rows.add(list[n + 3] as usize * HIDDEN_SIZE + 192), 3);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + 192);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));
@@ -951,7 +978,7 @@ unsafe fn refresh_threat_side_avx2(dst: &mut [i16; HIDDEN_SIZE], weights: &Threa
 
         for (n, &idx) in list.iter().enumerate() {
             if n < main_end {
-                _mm_prefetch(rows.add(list[n + 3] as usize * HIDDEN_SIZE + 384), _MM_HINT_T0);
+                prefetch_lines(rows.add(list[n + 3] as usize * HIDDEN_SIZE + 384), 2);
             }
             let r = rows.add(idx as usize * HIDDEN_SIZE + 384);
             a0 = _mm256_add_epi16(a0, _mm256_cvtepi8_epi16(_mm_load_si128(r as *const __m128i)));

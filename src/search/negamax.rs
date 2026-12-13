@@ -33,6 +33,8 @@ impl Searcher {
         self.stopped = false;
         self.nodes_at_last_check = 0;
         self.start_time = Instant::now();
+        self.nmp_min_ply = 0;
+        self.double_ext_stack = [0; MAX_PLY];
         self.tt.new_search();
         self.reload_params();
         self.soft_time_ms = soft_time;
@@ -243,8 +245,23 @@ impl Searcher {
         board.ensure_accumulator_ready();
         board.ensure_threats_ready();
 
+        self.nmp_min_ply = 0;
+        self.double_ext_stack = [0; MAX_PLY];
+        self.root_moves.clear();
+        let legal_moves = generate_legal_moves(board);
+        if legal_moves.count == 0 {
+            return;
+        }
+        for &m in legal_moves.as_slice() {
+            self.root_moves.push(RootMove {
+                mv: m,
+                score: -INFINITY,
+                nodes: 0,
+                bound: TTFlag::Exact,
+            });
+        }
+
         for depth in start_depth..=target_depth {
-            self.root_moves.clear();
             if self.stopped {
                 break;
             }
@@ -307,6 +324,7 @@ impl Searcher {
             if self.root_best_move_pending != Move::NULL {
                 self.root_best_move = self.root_best_move_pending;
             }
+            self.root_moves.sort_by_key(|rm| std::cmp::Reverse(rm.score));
         }
     }
 
@@ -537,6 +555,12 @@ impl Searcher {
 
         let tt_pv = is_pv || (has_tt && tt_is_pv);
 
+        if ply == 0 && tt_move == Move::NULL && !self.root_moves.is_empty() {
+            tt_move = self.root_moves[0].mv;
+        }
+        let tt_capture = tt_move != Move::NULL
+            && (board.piece_on[tt_move.to()] != Piece::None || tt_move.move_type() == MoveType::EnPassant);
+
         let prior_reduction = if ply > 0 && !in_check { self.reduction_stack[(ply - 1) as usize] } else { 0 };
         if has_tt
             && excluded_move == Move::NULL
@@ -562,9 +586,10 @@ impl Searcher {
         } else {
             let raw_eval = if has_tt && tt_raw_eval != crate::tt::RAW_EVAL_NONE {
                 tt_raw_eval as i32
-            } else {
-                evaluate(board)
-            };
+        } else {
+            self.prefetch_corr(board);
+            evaluate(board)
+        };
             (
                 self.corrected_eval(board, ply, raw_eval),
                 raw_eval.clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16,
@@ -692,7 +717,7 @@ impl Searcher {
 
         if !is_pv && !in_check {
             let rfp_margin = ((self.rfp_base - self.rfp_improving * (improving as i32)) * (depth as i32) - improvement / 16).max(0);
-            if depth <= 6 && eval - rfp_margin >= beta {
+            if depth <= 8 && eval - rfp_margin >= beta {
                 if need_store_eval {
                     self.tt.store_eval(board.tt_hash, raw_eval_to_store);
                 }
@@ -710,6 +735,7 @@ impl Searcher {
             }
 
             if excluded_move == Move::NULL
+                && ply >= self.nmp_min_ply
                 && depth >= 3
                 && eval >= beta
                 && board.has_non_pawn_material(board.side_to_move)
@@ -730,11 +756,36 @@ impl Searcher {
                 let score = -self.negamax(board, depth.saturating_sub(r), ply + 1, -beta, -beta + 1, false, Move::NULL, !cut_node, false);
                 board.undo_null_move(undo);
 
+                if self.stopped {
+                    return 0;
+                }
+
                 if score >= beta {
-                    if need_store_eval {
-                        self.tt.store_eval(board.tt_hash, raw_eval_to_store);
+                    if depth >= 12 && self.nmp_min_ply == 0 && (ply as usize) < MAX_PLY {
+                        let verif_depth = depth.saturating_sub(r);
+                        let saved_killers = self.killers[ply as usize];
+                        let saved_eval = self.eval_stack[ply as usize];
+                        self.nmp_min_ply = ply + (verif_depth * 3) / 4;
+                        let verif_score = self.negamax(board, verif_depth, ply, beta - 1, beta, false, Move::NULL, false, false);
+                        self.nmp_min_ply = 0;
+                        self.killers[ply as usize] = saved_killers;
+                        self.eval_stack[ply as usize] = saved_eval;
+
+                        if self.stopped {
+                            return 0;
+                        }
+                        if verif_score >= beta {
+                            if need_store_eval {
+                                self.tt.store_eval(board.tt_hash, raw_eval_to_store);
+                            }
+                            return if verif_score >= MATE_SCORE - 100 { beta } else { verif_score };
+                        }
+                    } else {
+                        if need_store_eval {
+                            self.tt.store_eval(board.tt_hash, raw_eval_to_store);
+                        }
+                        return if score >= MATE_SCORE - 100 { beta } else { score };
                     }
-                    return if score >= MATE_SCORE - 100 { beta } else { score };
                 }
             }
         }
@@ -753,6 +804,11 @@ impl Searcher {
         }
 
         let mut extension = 0;
+        let double_exts = if ply > 0 && (ply as usize) < MAX_PLY {
+            self.double_ext_stack[(ply - 1) as usize]
+        } else {
+            0
+        };
 
         if ply > 0
             && depth >= 7
@@ -786,17 +842,17 @@ impl Searcher {
             if score < singular_beta {
                 let double_margin = singular_margin * 2;
                 let triple_margin = singular_margin * 3;
-                if !is_pv && score < singular_beta - triple_margin {
+                if !is_pv && double_exts < 6 && score < singular_beta - triple_margin {
                     extension = 3;
-                } else if !is_pv && score < singular_beta - double_margin {
+                } else if !is_pv && double_exts < 6 && score < singular_beta - double_margin {
                     extension = 2;
                 } else {
                     extension = 1;
                 }
-            } else if singular_beta >= beta {
+            } else if !is_pv && singular_beta >= beta {
                 return singular_beta;
             } else if tt_score >= beta {
-                extension = if !is_pv { -2 } else { -1 };
+                extension = if !is_pv { -2 } else { 0 };
             } else if cut_node {
                 extension = -1;
             }
@@ -861,9 +917,43 @@ impl Searcher {
                 self.noisy_history_score(board, m, pt)
             };
 
-            let lmr_depth = if depth >= 3 && moves_searched >= (if tt_pv { 2 } else { 3 }) {
-                let r = self.lmr(depth as usize, moves_searched);
-                (depth as i32 - 1 - r).max(0)
+            let lmr_depth_threshold = if tt_pv { 2 } else { 1 };
+            let lmr_applies = depth >= 2 && moves_searched >= lmr_depth_threshold && (!tt_pv || is_quiet || !picker.last_see_ge_zero);
+            let mut r_1024 = if lmr_applies {
+                let mut r = self.lmr_raw(depth as usize, moves_searched);
+                if !is_quiet {
+                    r = r * 520 / 1024;
+                    if !picker.last_see_ge_zero {
+                        r += 2048;
+                    }
+                    r -= hist.clamp(-2048, 2048);
+                } else {
+                    if m == killers[0] || m == killers[1] || m == counter_move {
+                        r -= 2048;
+                    }
+                    if tt_capture {
+                        r += 1024;
+                    }
+                    r -= (hist / 4).clamp(-3072, 3072);
+                }
+                if !improving {
+                    r += 1024;
+                } else {
+                    r -= (improvement * 16).clamp(0, 2048);
+                }
+                if cut_node {
+                    r += 1536;
+                }
+                if tt_pv {
+                    r -= 1024;
+                }
+                r
+            } else {
+                0
+            };
+
+            let lmr_depth = if lmr_applies {
+                (depth as i32 - 1 - (r_1024 >> 10).max(0)).max(0)
             } else {
                 depth as i32 - 1
             };
@@ -938,15 +1028,9 @@ impl Searcher {
             }
 
             let nodes_before = if ply == 0 { self.nodes } else { 0 };
-            let lmr_depth_threshold = if tt_pv { 2 } else { 1 };
-            let lmr_applies = depth >= 2 && moves_searched >= lmr_depth_threshold && (!tt_pv || is_quiet);
             let is_see_ge_zero = lmr_applies && !is_quiet && picker.last_see_ge_zero;
 
-            let direct_check = if moves_searched == 0 {
-                board.gives_direct_check(m)
-            } else {
-                picker.gives_check(board, m)
-            };
+            let direct_check = picker.gives_check(board, m);
 
             let f = m.from();
             let may_discover = !direct_check
@@ -963,6 +1047,9 @@ impl Searcher {
             debug_assert_eq!(gives_check, board.in_check(), "gives_check mismatch on {m}");
 
             let ext = if m == tt_move { extension } else { 0 };
+            if (ply as usize) < MAX_PLY {
+                self.double_ext_stack[ply as usize] = double_exts + u8::from(ext >= 2);
+            }
 
             let score = if moves_searched == 0 {
                 let next_depth = (depth as i32 - 1 + ext).clamp(0, MAX_PLY as i32 - 1) as u8;
@@ -972,44 +1059,15 @@ impl Searcher {
                 }
                 -self.negamax(board, next_depth, ply + 1, -beta, -alpha, is_pv, Move::NULL, child_cut, gives_check)
             } else {
-                // compute reduction after tt prefetch to overlap memory latency
                 let mut r = 0;
                 if lmr_applies {
-                    r = self.lmr(depth as usize, moves_searched);
-
-                    if !is_quiet {
-                        r = r * 33 / 64;
-                        if !is_see_ge_zero {
-                            r += 2;
-                        }
-                        r -= (hist / 1024).clamp(-2, 2);
-                    }
-                    if !improving {
-                        r += 1;
-                    }
-                    if improving {
-                        r -= (improvement / 64).clamp(0, 2);
-                    }
-                    if cut_node {
-                        r += 2;
-                    }
-                    if is_quiet {
-                        if m == killers[0] || m == killers[1] || m == counter_move {
-                            r -= 2;
-                        }
-                        r -= (hist / 4096).clamp(-3, 3);
-                    }
-                    if tt_pv {
-                        r -= 1;
-                    }
                     if self.thread_id > 0 && ((moves_searched + self.thread_id) % 2 == 0) {
-                        r += 1;
+                        r_1024 += 1024;
                     }
-
-                    r = r.clamp(0, depth as i32 - 1);
                     if gives_check {
-                        r = 0;
+                        r_1024 -= 1024;
                     }
+                    r = (r_1024 >> 10).clamp(0, depth as i32 - 1);
                     if !is_quiet && is_see_ge_zero {
                         r = r.min(2);
                     }

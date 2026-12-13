@@ -1,7 +1,6 @@
-use super::{CORR_BUCKETS, CORR_ENTRIES, MATE_SCORE, MAX_PLY, Searcher};
+use super::{CORR_ENTRIES, MATE_SCORE, MAX_PLY, Searcher};
 use crate::bitboard::Bitboard;
 use crate::board::{Board, noisy_victim_index};
-use crate::eval::evaluate;
 use crate::types::{Move, MoveType, Piece, PieceType};
 
 const CONT_OFFSETS: [usize; 4] = [1, 2, 4, 6];
@@ -20,28 +19,34 @@ pub(super) fn update_corr(val: &mut i16, bonus: i32) {
 
 impl Searcher {
     #[inline(always)]
-    pub(super) fn raw_eval(&self, board: &mut Board) -> i32 {
-        if let Some(entry) = self.tt.probe(board.tt_hash) {
-            if entry.raw_eval != crate::tt::RAW_EVAL_NONE {
-                return entry.raw_eval as i32;
-            }
+    pub(super) fn prefetch_corr(&self, board: &Board) {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let side = board.side_to_move as usize;
+            let p_idx = (board.pawn_hash as usize) & (CORR_ENTRIES - 1);
+            let w_np_idx = (board.non_pawn_hash[0] as usize) & (CORR_ENTRIES - 1);
+            let b_np_idx = (board.non_pawn_hash[1] as usize) & (CORR_ENTRIES - 1);
+            _mm_prefetch(self.pawn_corr[side].as_ptr().add(p_idx) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(self.non_pawn_corr[0][side].as_ptr().add(w_np_idx) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(self.non_pawn_corr[1][side].as_ptr().add(b_np_idx) as *const i8, _MM_HINT_T0);
         }
-        evaluate(board)
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = board;
     }
 
     #[inline(always)]
     pub(super) fn corrected_eval(&self, board: &Board, ply: u8, raw: i32) -> i32 {
         let side = board.side_to_move as usize;
-        let bucket = (board.halfmove_clock as usize >> 4).min(CORR_BUCKETS - 1);
 
         let p_idx = (board.pawn_hash as usize) & (CORR_ENTRIES - 1);
         let w_np_idx = (board.non_pawn_hash[0] as usize) & (CORR_ENTRIES - 1);
         let b_np_idx = (board.non_pawn_hash[1] as usize) & (CORR_ENTRIES - 1);
 
         let (pawn_term, np_term) = unsafe {
-            let p = *self.pawn_corr.get_unchecked(bucket).get_unchecked(side).get_unchecked(p_idx) as i32;
-            let w = *self.non_pawn_corr.get_unchecked(bucket).get_unchecked(0).get_unchecked(side).get_unchecked(w_np_idx) as i32;
-            let b = *self.non_pawn_corr.get_unchecked(bucket).get_unchecked(1).get_unchecked(side).get_unchecked(b_np_idx) as i32;
+            let p = *self.pawn_corr.get_unchecked(side).get_unchecked(p_idx) as i32;
+            let w = *self.non_pawn_corr.get_unchecked(0).get_unchecked(side).get_unchecked(w_np_idx) as i32;
+            let b = *self.non_pawn_corr.get_unchecked(1).get_unchecked(side).get_unchecked(b_np_idx) as i32;
             (p, w + b)
         };
 
@@ -95,15 +100,14 @@ impl Searcher {
     pub(super) fn update_corrhist(&mut self, board: &Board, ply: u8, depth: u8, diff: i32) {
         let bonus = (self.corr_weight * (depth as i32) * diff / 128).clamp(-1200, 1200);
         let side = board.side_to_move as usize;
-        let bucket = (board.halfmove_clock as usize >> 4).min(CORR_BUCKETS - 1);
 
         let p_idx = (board.pawn_hash as usize) & (CORR_ENTRIES - 1);
         let w_np_idx = (board.non_pawn_hash[0] as usize) & (CORR_ENTRIES - 1);
         let b_np_idx = (board.non_pawn_hash[1] as usize) & (CORR_ENTRIES - 1);
 
-        update_corr(&mut self.pawn_corr[bucket][side][p_idx], bonus);
-        update_corr(&mut self.non_pawn_corr[bucket][0][side][w_np_idx], bonus);
-        update_corr(&mut self.non_pawn_corr[bucket][1][side][b_np_idx], bonus);
+        update_corr(&mut self.pawn_corr[side][p_idx], bonus);
+        update_corr(&mut self.non_pawn_corr[0][side][w_np_idx], bonus);
+        update_corr(&mut self.non_pawn_corr[1][side][b_np_idx], bonus);
 
         let ply_idx = ply as usize;
         if ply_idx >= 1 {
