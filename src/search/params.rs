@@ -9,8 +9,8 @@ pub static NMP_EVAL_DIV: AtomicI32 = AtomicI32::new(200);
 pub static CORR_WEIGHT: AtomicI32 = AtomicI32::new(153);
 pub static CORR_LIMIT: AtomicI32 = AtomicI32::new(80);
 
-pub const DEFAULT_LMR_BASE: i32 = 30;
-pub const DEFAULT_LMR_DIVISOR: i32 = 225;
+pub const DEFAULT_LMR_BASE: i32 = 75;
+pub const DEFAULT_LMR_DIVISOR: i32 = 195;
 pub static LMR_BASE: AtomicI32 = AtomicI32::new(DEFAULT_LMR_BASE);
 pub static LMR_DIVISOR: AtomicI32 = AtomicI32::new(DEFAULT_LMR_DIVISOR);
 
@@ -23,10 +23,10 @@ pub fn rebuild_lmr_table() {
     for depth in 0..64 {
         for moves in 0..64 {
             let r = if depth == 0 || moves == 0 {
-                1024
+                0
             } else {
                 let ln_prod = (depth as f32).ln() * (moves as f32).ln();
-                (((base + ln_prod / div) * 1024.0) as i32).max(1024)
+                (((base + ln_prod / div) * 1024.0) as i32).max(0)
             };
             LMR_TABLE[depth * 64 + moves].store(r, Ordering::Relaxed);
         }
