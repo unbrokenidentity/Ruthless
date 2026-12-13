@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::board::Board;
 use crate::types::Color;
 
-pub static MOVE_OVERHEAD_MS: AtomicU64 = AtomicU64::new(15);
+pub static MOVE_OVERHEAD_MS: AtomicU64 = AtomicU64::new(10);
 
 #[inline(always)]
 pub fn move_overhead() -> u128 {
@@ -100,7 +100,7 @@ impl TimeManager {
         let move_num = board.fullmove_number as f64;
         let remaining_moves = 20.0 + 35.0 * f64::exp(-0.035 * move_num);
 
-        // keep a small increment reserve in fast games so clock doesnt bleed out early
+        // keep an increment reserve in fast games so clock does not bleed out early
         let inc_weight = if usable_time > inc * 15.0 { 0.82 } else { 0.72 };
         let base_time = (usable_time / remaining_moves) + inc_weight * inc;
 
@@ -173,7 +173,6 @@ impl TimeManager {
         if elapsed_ms >= dynamic_soft_ms {
             return true;
         }
-        // skip launching a new depth when stable and unlikely to finish within soft time
         if depth >= 6 && stable_iterations >= 2 && score_drop < 25 {
             return elapsed_ms * 100 >= dynamic_soft_ms * 62;
         }
@@ -206,7 +205,7 @@ mod tests {
     fn critical_low_time_never_exceeds_remaining() {
         let board = Board::default();
         let tc = TimeControl {
-            wtime: Some(15),
+            wtime: Some(10),
             winc: 100,
             ..Default::default()
         };
