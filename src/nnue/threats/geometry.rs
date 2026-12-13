@@ -147,6 +147,24 @@ const PERMUTATION: [[u8; 64]; 64] = {
     table
 };
 
+static PERM_QUARTERS: [[Aligned64; 4]; 64] = {
+    let mut table = [const { [const { Aligned64([0x80; 64]) }; 4] }; 64];
+    let mut focus = 0usize;
+    while focus < 64 {
+        let mut i = 0usize;
+        while i < 64 {
+            let sq = PERMUTATION[focus][i];
+            if sq < 64 {
+                let q = (sq >> 4) as usize;
+                table[focus][q].0[i] = sq & 15;
+            }
+            i += 1;
+        }
+        focus += 1;
+    }
+    table
+};
+
 #[inline(always)]
 const fn bit_ray_fill(mut br: u64) -> u64 {
     br = br.wrapping_add(0x7E7E_7E7E_7E7E_7E7E) & 0x8080_8080_8080_8080;
@@ -160,8 +178,6 @@ fn closest_occupied(occupied: u64) -> u64 {
 }
 
 struct RayScan {
-    pieces: [u8; 64],
-    occupied: u64,
     closest: u64,
     outgoing: u64,
     incoming: u64,
@@ -170,8 +186,7 @@ struct RayScan {
 }
 
 #[inline(always)]
-fn scan_rays_scalar(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) -> RayScan {
-    let mut pieces = [Piece::None as u8; 64];
+fn scan_rays_scalar(perm: &[u8; 64], board_bits: &[u8; 64], focus_piece: Piece) -> RayScan {
     let mut occupied = 0u64;
     let mut out_ok = 0u64;
     let mut in_ok = 0u64;
@@ -184,9 +199,7 @@ fn scan_rays_scalar(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) 
     for i in 0..64 {
         let sq = perm[i];
         if sq < 64 {
-            let p = mailbox[sq as usize] as u8;
-            pieces[i] = p;
-            let b = PIECE_TO_BIT_LUT[(p & 15) as usize];
+            let b = board_bits[sq as usize];
             if b != 0 {
                 let bit_i = 1u64 << i;
                 occupied |= bit_i;
@@ -208,8 +221,6 @@ fn scan_rays_scalar(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) 
 
     let closest = closest_occupied(occupied);
     RayScan {
-        pieces,
-        occupied,
         closest,
         outgoing: OUTGOING_THREATS[focus_piece as usize] & out_ok & closest,
         incoming: in_ok & closest,
@@ -220,24 +231,89 @@ fn scan_rays_scalar(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn scan_rays_avx2(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) -> RayScan {
+unsafe fn mailbox_to_bits_avx2(mailbox: &[Piece; 64], out: &mut [u8; 64]) {
     use std::arch::x86_64::*;
     unsafe {
-        let mut pieces = [Piece::None as u8; 64];
-        let mut bits = [0u8; 64];
-        for i in 0..64 {
-            let sq = *perm.get_unchecked(i);
-            if sq < 64 {
-                let p = *mailbox.get_unchecked(sq as usize) as u8;
-                *pieces.get_unchecked_mut(i) = p;
-                *bits.get_unchecked_mut(i) = *PIECE_TO_BIT_LUT.get_unchecked((p & 15) as usize);
-            }
-        }
+        let lut = _mm256_setr_epi8(
+            bit::WHITE_PAWN as i8,
+            bit::KNIGHT as i8,
+            bit::BISHOP as i8,
+            bit::ROOK as i8,
+            bit::QUEEN as i8,
+            bit::KING as i8,
+            bit::BLACK_PAWN as i8,
+            bit::KNIGHT as i8,
+            bit::BISHOP as i8,
+            bit::ROOK as i8,
+            bit::QUEEN as i8,
+            bit::KING as i8,
+            0,
+            0,
+            0,
+            0,
+            bit::WHITE_PAWN as i8,
+            bit::KNIGHT as i8,
+            bit::BISHOP as i8,
+            bit::ROOK as i8,
+            bit::QUEEN as i8,
+            bit::KING as i8,
+            bit::BLACK_PAWN as i8,
+            bit::KNIGHT as i8,
+            bit::BISHOP as i8,
+            bit::ROOK as i8,
+            bit::QUEEN as i8,
+            bit::KING as i8,
+            0,
+            0,
+            0,
+            0,
+        );
+        let p_lo = _mm256_loadu_si256(mailbox.as_ptr() as *const __m256i);
+        let p_hi = _mm256_loadu_si256(mailbox.as_ptr().add(32) as *const __m256i);
+        _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, _mm256_shuffle_epi8(lut, p_lo));
+        _mm256_storeu_si256(out.as_mut_ptr().add(32) as *mut __m256i, _mm256_shuffle_epi8(lut, p_hi));
+    }
+}
 
-        let b_lo = _mm256_loadu_si256(bits.as_ptr() as *const __m256i);
-        let b_hi = _mm256_loadu_si256(bits.as_ptr().add(32) as *const __m256i);
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_rays_avx2(focus: Square, board_bits: &[u8; 64], focus_piece: Piece) -> RayScan {
+    use std::arch::x86_64::*;
+    unsafe {
+        let bp = board_bits.as_ptr() as *const __m128i;
+        let m0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bp));
+        let m1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bp.add(1)));
+        let m2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bp.add(2)));
+        let m3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(bp.add(3)));
+
+        let pq = &PERM_QUARTERS[focus as usize];
+        let pq0 = pq[0].0.as_ptr() as *const __m256i;
+        let pq1 = pq[1].0.as_ptr() as *const __m256i;
+        let pq2 = pq[2].0.as_ptr() as *const __m256i;
+        let pq3 = pq[3].0.as_ptr() as *const __m256i;
+
+        let b_lo = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(m0, _mm256_load_si256(pq0)),
+                _mm256_shuffle_epi8(m1, _mm256_load_si256(pq1)),
+            ),
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(m2, _mm256_load_si256(pq2)),
+                _mm256_shuffle_epi8(m3, _mm256_load_si256(pq3)),
+            ),
+        );
+        let b_hi = _mm256_or_si256(
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(m0, _mm256_load_si256(pq0.add(1))),
+                _mm256_shuffle_epi8(m1, _mm256_load_si256(pq1.add(1))),
+            ),
+            _mm256_or_si256(
+                _mm256_shuffle_epi8(m2, _mm256_load_si256(pq2.add(1))),
+                _mm256_shuffle_epi8(m3, _mm256_load_si256(pq3.add(1))),
+            ),
+        );
+
         let zero = _mm256_setzero_si256();
-
         let nz_mask = |v0: __m256i, v1: __m256i| -> u64 {
             let m0 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, zero)) as u32) as u64;
             let m1 = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, zero)) as u32) as u64;
@@ -266,8 +342,6 @@ unsafe fn scan_rays_avx2(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Pi
         let non_king_bits = nz_mask(_mm256_and_si256(b_lo, nk_mask), _mm256_and_si256(b_hi, nk_mask));
 
         RayScan {
-            pieces,
-            occupied,
             closest,
             outgoing: OUTGOING_THREATS[focus_piece as usize] & out_ok & closest,
             incoming: in_ok & closest,
@@ -278,12 +352,26 @@ unsafe fn scan_rays_avx2(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Pi
 }
 
 #[inline(always)]
-fn scan_rays(perm: &[u8; 64], mailbox: &[Piece; 64], focus_piece: Piece) -> RayScan {
+fn mailbox_to_bits(mailbox: &[Piece; 64]) -> [u8; 64] {
+    let mut out = [0u8; 64];
     #[cfg(target_arch = "x86_64")]
     if has_avx2() {
-        return unsafe { scan_rays_avx2(perm, mailbox, focus_piece) };
+        unsafe { mailbox_to_bits_avx2(mailbox, &mut out) };
+        return out;
     }
-    scan_rays_scalar(perm, mailbox, focus_piece)
+    for i in 0..64 {
+        out[i] = PIECE_TO_BIT_LUT[(mailbox[i] as usize) & 15];
+    }
+    out
+}
+
+#[inline(always)]
+fn scan_rays(focus: Square, board_bits: &[u8; 64], focus_piece: Piece) -> RayScan {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        return unsafe { scan_rays_avx2(focus, board_bits, focus_piece) };
+    }
+    scan_rays_scalar(&PERMUTATION[focus as usize], board_bits, focus_piece)
 }
 
 #[inline(always)]
@@ -315,14 +403,14 @@ fn update_threats_for_piece<const PUT: bool, const CHANGES_OCC: bool>(
     masks: [u8; 2],
     need: [bool; 2],
     mailbox: &[Piece; 64],
+    board_bits: &[u8; 64],
     piece: Piece,
     focus: Square,
     subs: &mut [ThreatList; 2],
     adds: &mut [ThreatList; 2],
 ) {
     let perm = &PERMUTATION[focus as usize];
-    let scan = scan_rays(perm, mailbox, piece);
-    let _ = scan.occupied;
+    let scan = scan_rays(focus, board_bits, piece);
 
     let focus_out = if PUT { &mut *adds } else { &mut *subs };
     if piece.piece_type() != PieceType::King {
@@ -331,7 +419,7 @@ fn update_threats_for_piece<const PUT: bool, const CHANGES_OCC: bool>(
             let idx = m.trailing_zeros() as usize;
             m &= m - 1;
             let to_sq = Square::new(perm[idx]);
-            let victim = Piece::from_index(scan.pieces[idx] as usize);
+            let victim = mailbox[to_sq as usize];
             push_threat_both(tables, masks, need, piece, focus, victim, to_sq, focus_out);
         }
 
@@ -340,7 +428,7 @@ fn update_threats_for_piece<const PUT: bool, const CHANGES_OCC: bool>(
             let idx = m.trailing_zeros() as usize;
             m &= m - 1;
             let from_sq = Square::new(perm[idx]);
-            let attacker = Piece::from_index(scan.pieces[idx] as usize);
+            let attacker = mailbox[from_sq as usize];
             push_threat_both(tables, masks, need, attacker, from_sq, piece, focus, focus_out);
         }
     }
@@ -359,8 +447,8 @@ fn update_threats_for_piece<const PUT: bool, const CHANGES_OCC: bool>(
             v_mask &= v_mask - 1;
             let s_sq = Square::new(perm[s_idx]);
             let v_sq = Square::new(perm[v_idx]);
-            let s_pc = Piece::from_index(scan.pieces[s_idx] as usize);
-            let v_pc = Piece::from_index(scan.pieces[v_idx] as usize);
+            let s_pc = mailbox[s_sq as usize];
+            let v_pc = mailbox[v_sq as usize];
             push_threat_both(tables, masks, need, s_pc, s_sq, v_pc, v_sq, disc_out);
         }
     }
@@ -392,24 +480,27 @@ pub fn collect_move_threat_diffs(
 
     let tables = threat_tables();
     let mut board = *prev_mailbox;
+    let mut board_bits = mailbox_to_bits(&board);
     let from = m.from();
     let to = m.to();
     let move_type = m.move_type();
     let moved = board[from as usize];
     let us = moved.color();
 
-    update_threats_for_piece::<false, true>(tables, masks, need, &board, moved, from, subs, adds);
+    update_threats_for_piece::<false, true>(tables, masks, need, &board, &board_bits, moved, from, subs, adds);
     board[from as usize] = Piece::None;
+    board_bits[from as usize] = 0;
 
     if move_type != MoveType::Castling && captured != Piece::None {
-        update_threats_for_piece::<false, false>(tables, masks, need, &board, captured, to, subs, adds);
+        update_threats_for_piece::<false, false>(tables, masks, need, &board, &board_bits, captured, to, subs, adds);
         let landed = if move_type == MoveType::Promotion {
             Piece::new(us, m.promo_type())
         } else {
             moved
         };
         board[to as usize] = landed;
-        update_threats_for_piece::<true, false>(tables, masks, need, &board, landed, to, subs, adds);
+        board_bits[to as usize] = PIECE_TO_BIT_LUT[landed as usize];
+        update_threats_for_piece::<true, false>(tables, masks, need, &board, &board_bits, landed, to, subs, adds);
         return;
     }
 
@@ -417,14 +508,16 @@ pub fn collect_move_threat_diffs(
         MoveType::EnPassant => {
             let cap_sq = Square::from_coords(to.file(), from.rank());
             let cap_pawn = Piece::new(!us, PieceType::Pawn);
-            update_threats_for_piece::<false, true>(tables, masks, need, &board, cap_pawn, cap_sq, subs, adds);
+            update_threats_for_piece::<false, true>(tables, masks, need, &board, &board_bits, cap_pawn, cap_sq, subs, adds);
             board[cap_sq as usize] = Piece::None;
+            board_bits[cap_sq as usize] = 0;
         }
         MoveType::Castling => {
             let (rook_from, _) = castling_rook_squares(to);
             let rook = board[rook_from as usize];
-            update_threats_for_piece::<false, true>(tables, masks, need, &board, rook, rook_from, subs, adds);
+            update_threats_for_piece::<false, true>(tables, masks, need, &board, &board_bits, rook, rook_from, subs, adds);
             board[rook_from as usize] = Piece::None;
+            board_bits[rook_from as usize] = 0;
         }
         _ => {}
     }
@@ -435,12 +528,14 @@ pub fn collect_move_threat_diffs(
         moved
     };
     board[to as usize] = landed;
-    update_threats_for_piece::<true, true>(tables, masks, need, &board, landed, to, subs, adds);
+    board_bits[to as usize] = PIECE_TO_BIT_LUT[landed as usize];
+    update_threats_for_piece::<true, true>(tables, masks, need, &board, &board_bits, landed, to, subs, adds);
 
     if move_type == MoveType::Castling {
         let (_, rook_to) = castling_rook_squares(to);
         let rook = Piece::new(us, PieceType::Rook);
         board[rook_to as usize] = rook;
-        update_threats_for_piece::<true, true>(tables, masks, need, &board, rook, rook_to, subs, adds);
+        board_bits[rook_to as usize] = PIECE_TO_BIT_LUT[rook as usize];
+        update_threats_for_piece::<true, true>(tables, masks, need, &board, &board_bits, rook, rook_to, subs, adds);
     }
 }
