@@ -86,13 +86,13 @@ impl Accumulator {
         threat_adds: &[u16],
         net: &'static Network,
     ) {
-        let psq_adds = &delta.adds[side][..delta.add_count[side] as usize];
-        let psq_subs = &delta.subs[side][..delta.sub_count[side] as usize];
-
-        if psq_adds.is_empty() && psq_subs.is_empty() && threat_subs.is_empty() && threat_adds.is_empty() {
-            self.vals[side] = src.vals[side];
+        if threat_subs.is_empty() && threat_adds.is_empty() {
+            self.apply_delta_from_side(src, side, delta, net);
             return;
         }
+
+        let psq_adds = &delta.adds[side][..delta.add_count[side] as usize];
+        let psq_subs = &delta.subs[side][..delta.sub_count[side] as usize];
 
         #[cfg(target_arch = "x86_64")]
         if has_avx2() {
