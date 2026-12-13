@@ -1,46 +1,35 @@
+use crate::alloc::HugeBuffer;
 use crate::bitboard::Bitboard;
 use crate::types::{Color, SQUARE_NB, Square};
-use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicPtr, Ordering};
 
-// SliderEntry with direct pointers for fast access
+#[repr(C, align(32))]
 pub struct SliderEntry {
     pub attacks: *const Bitboard,
     pub mask: u64,
-}
-
-#[derive(Copy, Clone)]
-pub struct MagicEntry {
     pub magic: u64,
     pub shift: u8,
 }
 
-// SAFETY: SliderEntry contains raw pointers to static data in Vec<Bitboard> that are never modified after initialization.
-// The data is effectively immutable after initialization, making it safe to share between threads.
+// sliderentry points into immutable huge buffer data owned by slider tables
 unsafe impl Sync for SliderEntry {}
 unsafe impl Send for SliderEntry {}
 
-pub struct Magic {
-    pub mask: u64,
-    pub magic: u64,
-    pub shift: u8,
-    // store both magic and pext tables, chosen at startup
-    pub magic_offset: usize,
-    pub pext_offset: usize,
+struct Magic {
+    mask: u64,
+    magic: u64,
+    shift: u8,
+    offset: usize,
 }
 
 pub struct SliderTables {
-    pub bishop_entries: [SliderEntry; SQUARE_NB],
-    pub rook_entries: [SliderEntry; SQUARE_NB],
-    pub bishop_magics: [MagicEntry; SQUARE_NB],
-    pub rook_magics: [MagicEntry; SQUARE_NB],
-    pub slider_magic: Vec<Bitboard>,
-    pub slider_pext: Vec<Bitboard>,
-    // decided once at init to skip atomic load
-    pub use_pext: bool,
+    bishop_entries: [SliderEntry; SQUARE_NB],
+    rook_entries: [SliderEntry; SQUARE_NB],
+    _attack_table: HugeBuffer<Bitboard>,
+    use_pext: bool,
 }
 
-// const static tables for non-slider attacks (computed at compile time)
 pub const PAWN_ATTACKS: [[Bitboard; SQUARE_NB]; 2] = init_pawn_attacks();
 pub const KNIGHT_ATTACKS: [Bitboard; SQUARE_NB] = init_knight_attacks();
 pub const KING_ATTACKS: [Bitboard; SQUARE_NB] = init_king_attacks();
@@ -69,14 +58,13 @@ const fn init_pawn_attacks() -> [[Bitboard; SQUARE_NB]; 2] {
 
 const fn init_knight_attacks() -> [Bitboard; SQUARE_NB] {
     let mut table = [Bitboard::EMPTY; SQUARE_NB];
+    let offsets: [i8; 8] = [-17, -15, -10, -6, 6, 10, 15, 17];
     let mut sq = 0;
     while sq < 64 {
         let mut k = 0u64;
-        let offsets: [i8; 8] = [-17, -15, -10, -6, 6, 10, 15, 17];
         let mut i = 0;
         while i < 8 {
-            let off = offsets[i];
-            let to = sq as i8 + off;
+            let to = sq as i8 + offsets[i];
             if to >= 0 && to < 64 && ((sq as i8 % 8) - (to % 8)).abs() <= 2 {
                 k |= 1u64 << to;
             }
@@ -90,14 +78,13 @@ const fn init_knight_attacks() -> [Bitboard; SQUARE_NB] {
 
 const fn init_king_attacks() -> [Bitboard; SQUARE_NB] {
     let mut table = [Bitboard::EMPTY; SQUARE_NB];
+    let king_offsets: [i8; 8] = [-9, -8, -7, -1, 1, 7, 8, 9];
     let mut sq = 0;
     while sq < 64 {
         let mut kg = 0u64;
-        let king_offsets: [i8; 8] = [-9, -8, -7, -1, 1, 7, 8, 9];
         let mut i = 0;
         while i < 8 {
-            let off = king_offsets[i];
-            let to = sq as i8 + off;
+            let to = sq as i8 + king_offsets[i];
             if to >= 0 && to < 64 && ((sq as i8 % 8) - (to % 8)).abs() <= 1 {
                 kg |= 1u64 << to;
             }
@@ -182,7 +169,6 @@ const fn init_line() -> [[Bitboard; SQUARE_NB]; SQUARE_NB] {
     table
 }
 
-// still behind OnceLock because the tables need runtime allocation for slider magics
 static SLIDER_TABLES_PTR: AtomicPtr<SliderTables> = AtomicPtr::new(std::ptr::null_mut());
 static SLIDER_TABLES_INIT: OnceLock<SliderTables> = OnceLock::new();
 
@@ -235,6 +221,7 @@ pub fn queen_attacks(sq: Square, occ: Bitboard) -> Bitboard {
 }
 
 #[inline(always)]
+#[allow(dead_code)]
 pub fn between(sq1: Square, sq2: Square) -> Bitboard {
     if !sq1.is_valid() || !sq2.is_valid() {
         return Bitboard::EMPTY;
@@ -242,48 +229,49 @@ pub fn between(sq1: Square, sq2: Square) -> Bitboard {
     BETWEEN[sq1 as usize][sq2 as usize]
 }
 
+#[inline(always)]
+#[allow(dead_code)]
+pub fn aligned(sq1: Square, sq2: Square, sq3: Square) -> bool {
+    if !sq1.is_valid() || !sq2.is_valid() || !sq3.is_valid() {
+        return false;
+    }
+    sq1 == sq3 || LINE[sq1 as usize][sq3 as usize].contains(sq2)
+}
+
 impl SliderTables {
     fn init() -> Self {
         let use_pext = crate::setwise::detect_slider_style();
+        let mut total_entries = 0usize;
+        for sq in 0..64 {
+            total_entries += 1usize << Self::bishop_mask(sq).count_ones();
+            total_entries += 1usize << Self::rook_mask(sq).count_ones();
+        }
 
-        let mut slider_magic = Vec::with_capacity(107648);
-        let mut slider_pext = Vec::with_capacity(107648);
+        let mut attack_table = HugeBuffer::<Bitboard>::zeroed(total_entries);
         let mut prng = Prng(1070372);
+        let mut cursor = 0usize;
 
-        let bishop_magics = Self::init_slider(true, &mut slider_magic, &mut slider_pext, &mut prng);
-        let rook_magics = Self::init_slider(false, &mut slider_magic, &mut slider_pext, &mut prng);
+        let bishop_meta = Self::init_slider(true, use_pext, &mut attack_table, &mut cursor, &mut prng);
+        let rook_meta = Self::init_slider(false, use_pext, &mut attack_table, &mut cursor, &mut prng);
+        debug_assert_eq!(cursor, total_entries);
 
-        let make_entries = |magics: &[Magic; SQUARE_NB]| -> [SliderEntry; SQUARE_NB] {
+        let base_ptr = attack_table.as_ptr();
+        let make_entries = |meta: &[Magic; SQUARE_NB]| -> [SliderEntry; SQUARE_NB] {
             std::array::from_fn(|sq| {
-                let m = &magics[sq];
-                let attacks = if use_pext {
-                    unsafe { slider_pext.as_ptr().add(m.pext_offset) }
-                } else {
-                    unsafe { slider_magic.as_ptr().add(m.magic_offset) }
-                };
-                SliderEntry { attacks, mask: m.mask }
+                let m = &meta[sq];
+                SliderEntry {
+                    attacks: unsafe { base_ptr.add(m.offset) },
+                    mask: m.mask,
+                    magic: m.magic,
+                    shift: m.shift,
+                }
             })
         };
-
-        let make_magic_entries = |magics: &[Magic; SQUARE_NB]| -> [MagicEntry; SQUARE_NB] {
-            std::array::from_fn(|sq| MagicEntry {
-                magic: magics[sq].magic,
-                shift: magics[sq].shift,
-            })
-        };
-
-        let bishop_entries = make_entries(&bishop_magics);
-        let rook_entries = make_entries(&rook_magics);
-        let bishop_magics = make_magic_entries(&bishop_magics);
-        let rook_magics = make_magic_entries(&rook_magics);
 
         Self {
-            bishop_entries,
-            rook_entries,
-            bishop_magics,
-            rook_magics,
-            slider_magic,
-            slider_pext,
+            bishop_entries: make_entries(&bishop_meta),
+            rook_entries: make_entries(&rook_meta),
+            _attack_table: attack_table,
             use_pext,
         }
     }
@@ -295,8 +283,7 @@ impl SliderTables {
         if self.use_pext {
             return unsafe { *entry.attacks.add(crate::setwise::pext_index(occ.0, entry.mask)) };
         }
-        let m = &self.bishop_magics[sq as usize];
-        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, m.shift, m.magic)) }
+        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, entry.shift, entry.magic)) }
     }
 
     #[inline(always)]
@@ -306,17 +293,22 @@ impl SliderTables {
         if self.use_pext {
             return unsafe { *entry.attacks.add(crate::setwise::pext_index(occ.0, entry.mask)) };
         }
-        let m = &self.rook_magics[sq as usize];
-        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, m.shift, m.magic)) }
+        unsafe { *entry.attacks.add(crate::setwise::magic_index(occ.0, entry.mask, entry.shift, entry.magic)) }
     }
-fn init_slider(is_bishop: bool, magic_table: &mut Vec<Bitboard>, pext_table: &mut Vec<Bitboard>, prng: &mut Prng) -> [Magic; SQUARE_NB] {
+
+    fn init_slider(
+        is_bishop: bool,
+        use_pext: bool,
+        table: &mut [Bitboard],
+        cursor: &mut usize,
+        prng: &mut Prng,
+    ) -> [Magic; SQUARE_NB] {
         let mut magics = [const {
             Magic {
                 mask: 0,
                 magic: 0,
                 shift: 0,
-                magic_offset: 0,
-                pext_offset: 0,
+                offset: 0,
             }
         }; SQUARE_NB];
 
@@ -325,8 +317,26 @@ fn init_slider(is_bishop: bool, magic_table: &mut Vec<Bitboard>, pext_table: &mu
             let bits = mask.count_ones() as u8;
             let size = 1usize << bits;
             let shift = 64 - bits;
-            let magic_offset = magic_table.len();
-            let pext_offset = pext_table.len();
+            let offset = *cursor;
+            *cursor += size;
+
+            if use_pext {
+                for i in 0..size {
+                    let occ = Self::index_to_occupancy(i, bits, mask);
+                    table[offset + i] = if is_bishop {
+                        Self::bishop_rays(sq, Bitboard(occ))
+                    } else {
+                        Self::rook_rays(sq, Bitboard(occ))
+                    };
+                }
+                magics[sq] = Magic {
+                    mask,
+                    magic: 0,
+                    shift,
+                    offset,
+                };
+                continue;
+            }
 
             let mut occupancies = vec![0u64; size];
             let mut attacks = vec![Bitboard::EMPTY; size];
@@ -340,27 +350,20 @@ fn init_slider(is_bishop: bool, magic_table: &mut Vec<Bitboard>, pext_table: &mu
                 };
             }
 
-            // pext layout maps index i directly to attacks[i]
-            pext_table.resize(pext_offset + size, Bitboard::EMPTY);
-            pext_table[pext_offset..pext_offset + size].copy_from_slice(&attacks);
-
-            magic_table.resize(magic_offset + size, Bitboard::EMPTY);
-
-            let mut magic = 0;
             loop {
-                magic = prng.sparse();
+                let magic = prng.sparse();
                 if ((mask.wrapping_mul(magic)) >> 56).count_ones() < 6 {
                     continue;
                 }
 
-                magic_table[magic_offset..magic_offset + size].fill(Bitboard::EMPTY);
+                table[offset..offset + size].fill(Bitboard::EMPTY);
                 let mut fail = false;
 
                 for i in 0..size {
-                    let idx = magic_offset + (((occupancies[i].wrapping_mul(magic)) >> shift) as usize);
-                    if magic_table[idx] == Bitboard::EMPTY {
-                        magic_table[idx] = attacks[i];
-                    } else if magic_table[idx] != attacks[i] {
+                    let idx = offset + (((occupancies[i].wrapping_mul(magic)) >> shift) as usize);
+                    if table[idx] == Bitboard::EMPTY {
+                        table[idx] = attacks[i];
+                    } else if table[idx] != attacks[i] {
                         fail = true;
                         break;
                     }
@@ -371,8 +374,7 @@ fn init_slider(is_bishop: bool, magic_table: &mut Vec<Bitboard>, pext_table: &mu
                         mask,
                         magic,
                         shift,
-                        magic_offset,
-                        pext_offset,
+                        offset,
                     };
                     break;
                 }
@@ -475,12 +477,4 @@ impl Prng {
     fn sparse(&mut self) -> u64 {
         self.next() & self.next() & self.next()
     }
-}
-
-#[inline(always)]
-pub fn aligned(sq1: Square, sq2: Square, sq3: Square) -> bool {
-    if !sq1.is_valid() || !sq2.is_valid() || !sq3.is_valid() {
-        return false;
-    }
-    sq1 == sq3 || LINE[sq1 as usize][sq3 as usize].contains(sq2)
 }
